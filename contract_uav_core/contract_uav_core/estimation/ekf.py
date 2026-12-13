@@ -45,6 +45,7 @@ What W4-08b changed (closed loop without GPS):
     its held uncertainty is sized to the bias bound; the learning state is published.
   - SF-1: the held horizontal bias turns with the direction of travel.
   - SF-2: set_landed() is an explicit ground input.
+  - SF-3: set_wind() widens the speed envelope by the measured wind and its change.
 """
 
 import math
@@ -220,6 +221,13 @@ class ContractAwareEKF:
     # and the tiers at 0.6, GPS lost 2 s after arming, it drops at a 3.7 m true error, 0.4 s before
     # ground contact (with 5 m: at 5.0 m, after contact).
     POSITION_UNTRUSTED_EPV = 3.5  # m
+    # Round 2 (review R-08B SF-3): an unseen wind change moves the vehicle relative to the estimate,
+    # which assumes the drag it learned: the vehicle drifts toward moving with the new air, so its
+    # velocity error approaches the change of the wind vector and stays within it. With the measured
+    # wind (set_wind), without GPS velocity the horizontal speed envelope widens by the wind speed
+    # (_speed_limit), and each horizontal velocity variance is at least (|wind - wind learned| / 3)^2,
+    # the change since the bias was last learned (as W4-08's envelope, for the wind). A 6 m/s gust in
+    # hover was 1.05 x 3 sigma in velocity, and position_trusted dropped only at a 6.2 m true error.
 
     # mode='passthrough' (T7, decision D7): the accuracy keys in sensors['gps'] (PX4
     # vehicle_local_position: 1-sigma, eph and evh horizontal as sqrt(var_N + var_E), epv and evv
@@ -339,6 +347,9 @@ class ContractAwareEKF:
         self._bias_heading: Optional[Tuple[float, float]] = None
         # the ground input, None until set_landed() is called (SF-2)
         self._landed: Optional[bool] = None
+        # the measured wind (speed, direction), now and when the horizontal bias was last learned (SF-3)
+        self._wind: Optional[Tuple[float, float]] = None
+        self._wind_learned: Optional[Tuple[float, float]] = None
         # T5: the published position is self.x[0:3] + glide_offset while it glides back
         # (None otherwise); whether the GPS is recovering; the GPS state rows (0-5) used in
         # the last update, and ever
@@ -413,6 +424,25 @@ class ContractAwareEKF:
         that the NED origin is the ground). It holds until called again.
         """
         self._landed = bool(landed)
+
+    def set_wind(self, wind: Optional[Dict[str, any]]):
+        """The measured wind (round 2, review R-08B SF-3): the raw sensor dict's 'wind', {'speed':
+        m/s, 'direction': rad, the horizontal direction it blows toward, atan2(east, north), as the
+        benchmarks write it; absent: 0}, or None when there is none. The core passes it every step.
+        Without GPS velocity the horizontal speed envelope widens by the speed, and a change of the
+        wind since the bias was learned raises the velocity variance (the comment at
+        POSITION_UNTRUSTED_EPV).
+        A missing, negative or non-finite speed counts as no measurement. It changes no estimate."""
+        try:
+            speed = float(wind['speed'])
+            direction = float(wind.get('direction', 0.0) or 0.0)
+        except (TypeError, KeyError, ValueError, AttributeError):
+            self._wind = None
+            return
+        if math.isfinite(speed) and math.isfinite(direction) and speed >= 0.0:
+            self._wind = (speed, direction)
+        else:
+            self._wind = None
 
     def predict(self, dt: Optional[float] = None, *, accel_cmd: Optional[np.ndarray] = None):
         """
@@ -534,9 +564,20 @@ class ContractAwareEKF:
 
     def _speed_limit(self, i: int) -> float:
         """The speed envelope of axis i: NO_GPS_SPEED_LIMIT, or the largest speed flown on it with
-        GPS velocity if larger (fix round, B-1)."""
-        return max(self.NO_GPS_SPEED_LIMIT[i], self._speed_seen[i])
+        GPS velocity if larger (fix round, B-1); horizontally plus the measured wind speed (round 2,
+        SF-3: the vehicle may drift with the air)."""
+        limit = max(self.NO_GPS_SPEED_LIMIT[i], self._speed_seen[i])
+        if i < 2 and self._wind is not None:
+            limit += self._wind[0]
+        return limit
 
+    def _wind_change(self) -> float:
+        """|wind - wind learned|, m/s: the change of the measured wind vector since the horizontal
+        bias was last learned (round 2, SF-3), or 0 without both measurements."""
+        if self._wind is None or self._wind_learned is None:
+            return 0.0
+        (s1, d1), (s0, d0) = self._wind, self._wind_learned
+        return math.sqrt(max(s1 * s1 + s0 * s0 - 2.0 * s1 * s0 * math.cos(d1 - d0), 0.0))
 
     def process_noise(self, dt: float) -> np.ndarray:
         """The process noise of a step of dt seconds (T4).
@@ -945,6 +986,7 @@ class ContractAwareEKF:
                     acc = self._step_accel[i] + float(self.command_bias[i])
                     self.x[3 + i] += acc * dt
                     self.x[i] += 0.5 * acc * dt * dt
+        wind_floor = None
         for i in range(3):          # T4, S-1: an unmeasured velocity's error is bounded by the envelope
             if self.velocity_observed[i]:
                 self._outage_time[i] = 0.0
@@ -958,6 +1000,14 @@ class ContractAwareEKF:
                     # vehicle, through the controller, beyond the speeds of the envelope
                     paa, pab, pbb = self._cov[i]
                     cap = max(bound, self._bias_hold_sigma(i) * self._outage_time[i])
+                    if i < 2:
+                        # Round 2 (SF-3): at least the wind's change since the bias was learned
+                        if wind_floor is None:
+                            wind_floor = self._wind_change() / 3.0
+                        if wind_floor > cap:
+                            cap = wind_floor
+                        if pbb < wind_floor * wind_floor:       # raising a variance keeps P >= 0
+                            pbb = self._cov[i][2] = wind_floor * wind_floor
                     if pbb > cap * cap:
                         self._cov[i] = [paa, pab * cap / math.sqrt(pbb), cap * cap]
                 else:
@@ -1077,6 +1127,7 @@ class ContractAwareEKF:
         Round 2: the vertical axis is learned only while |v_z| < VERTICAL_LEARN_SPEED, and the
         learning time per channel is counted (BIAS_LEARNED_TIME; NB-1).
         Kept with the horizontal bias: the heading it was learned at (SF-1).
+        And the wind it was learned at (SF-3).
         """
         dt, T = self.last_dt, self.COMMAND_BIAS_TIME
         if self._landed is None:    # the heuristic: the NED origin is the ground (GROUND_CLEARANCE)
@@ -1108,13 +1159,14 @@ class ContractAwareEKF:
         if not learned:
             return
         anchor = self.command_bias_anchor.tolist()
-        if learned & 3 == 3:            # the speed and heading it was learned at, the anchor (B-1)
+        if learned & 3 == 3:            # the speed, heading and wind it was learned at, the anchor (B-1)
             speed = math.hypot(v[0], v[1])
             self._bias_speed[0] = speed
             if speed < self.LOW_SPEED:
                 anchor[0], anchor[1] = bias[0], bias[1]
             else:
                 self._bias_heading = (v[0] / speed, v[1] / speed)
+            self._wind_learned = self._wind
             self._learned_time[0] += dt
             if self._unlearned_sigma[0] > 0.0:
                 self._count_learning(0)

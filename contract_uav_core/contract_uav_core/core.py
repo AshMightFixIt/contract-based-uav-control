@@ -204,7 +204,8 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         else:
             self.last_wind_sensor = None
 
-        # 2. State estimation (predict + update)
+        # 2. State estimation (predict + update), told the measured wind (W4-08b round 2, SF-3)
+        self.ekf.set_wind(raw_sensors.get('wind'))
         self.ekf.predict(dt_predict)  # Propagate state forward (self.dt when t is None), with the last step's command (10b)
         state, estimation_ok = self.ekf.update(measurements, raw_sensors, self.time)
         state_dict = self.ekf.get_state()

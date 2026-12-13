@@ -48,18 +48,21 @@ class Run:
 
     outage: seconds without GPS (or of the glitch). speed: lose GPS once the vehicle, flying to a
     far waypoint from t = 95 s, reaches this speed, plus `delay` s (steady cruise). drag: the
-    plant's drag coefficient (kg/m). gust: a wind the estimator cannot see, from 1 s into the
-    outage. glitch: instead of an outage, the GPS stays valid but its x is off by this many metres.
+    plant's drag coefficient (kg/m). gust: a wind change the learned bias does not know, from 1 s
+    into the outage (the wind sensor reports it). glitch: instead of an outage, the GPS stays valid
+    but its x is off by this many metres.
     takeoff: start on the ground at z = ground_z with the core running and the plant disarmed
     (thrust 0) for 10 s, and lose GPS 2 s after arming (review R-08b S-2).
     W4-08b round 2: plant_hover is the plant's hover thrust and core_hover the tiers' (None: their
     default 0.5), a hover-thrust error when they differ (NB-1).
     ground_z: the ground's z, and the setpoint's offset from START; landed_input: feed the
-    estimator's set_landed() with the disarmed phase (SF-2)."""
+    estimator's set_landed() with the disarmed phase (SF-2).
+    wind: a constant wind instead of the probe's; wind_sensor=False leaves 'wind' out of the
+    sensors (SF-3)."""
 
     def __init__(self, outage, *, speed=None, delay=0.0, drag=0.05, gust=None, glitch=None,
                  takeoff=False, after=20.0, seed=1, plant_hover=0.5, core_hover=None,
-                 ground_z=0.0, landed_input=False):
+                 ground_z=0.0, landed_input=False, wind=None, wind_sensor=True):
         from contract_uav_core.core import AdaptiveDroneController
         from contract_uav_core.interfaces import AttitudeThrustCommand
         from contract_uav_core.sim.quadrotor import QuadrotorParams, QuadrotorPlant
@@ -77,6 +80,7 @@ class Run:
                                                    attitude_time_constant=0.1, drag_coefficient=drag),
                                    position=(0.0, 0.0, ground_z) if takeoff else START, ground_z=ground_z)
             self.ground_z = ground_z
+            fixed_wind = None if wind is None else np.array(wind, dtype=float)
             rng = np.random.default_rng(seed)
             s = plant.state
             t_start = 0.0 if takeoff else T_START
@@ -97,9 +101,9 @@ class Run:
                         self.t_loss = t                          # lost `delay` s after the speed
                 window = self.t_loss is not None and self.t_loss <= t < self.t_loss + outage
                 gps = not window or glitch is not None
-                wind = wind_at(t)
+                wind = wind_at(t) if fixed_wind is None else fixed_wind
                 if gust is not None and self.t_loss is not None and self.t_loss + 1.0 <= t < self.t_loss + outage:
-                    wind = np.array(gust, dtype=float)          # a gust the estimator cannot see
+                    wind = np.array(gust, dtype=float)          # a change the bias has not learned
                 gps_position = s.position + rng.normal(0, 0.01, 3)
                 if window and glitch is not None:
                     gps_position = gps_position + np.array([glitch, 0.0, 0.0])
@@ -110,7 +114,10 @@ class Run:
                                'rates': s.rates + rng.normal(0, 0.001, 3),
                                'valid': True, 'calibrated': True, 'temperature': 25.0},
                        'battery': {'voltage': 12.4}, 'motors': {'temperature': 30.0},
-                       'wind': {'speed': float(np.linalg.norm(wind[:2])), 'direction': 0.0}}
+                       'wind': {'speed': float(np.linalg.norm(wind[:2])),        # as the benchmarks
+                                'direction': float(np.arctan2(wind[1], wind[0]))}}
+                if not wind_sensor:
+                    del raw['wind']
                 if landed_input:
                     ctrl.ekf.set_landed(takeoff and t < 10.0)
                 control, tel = ctrl.control_step(raw)
@@ -219,16 +226,21 @@ def correction_rates(run):
 
 
 def test_g1_6_large_offset_at_return_is_reset_and_reaches_the_controller_at_once():
-    """G1.6: a 5 m/s gust that the estimator cannot see blows the vehicle 9.5 m off during an 8 s
-    outage. At the return the position is reset, not glided: the published position is the true
+    """G1.6: a 6 m/s gust that the learned bias does not know blows the vehicle 12.9 m off during an
+    8 s outage. At the return the position is reset, not glided: the published position is the true
     one at that very step, with one reset event (xy_reset_counter, delta_xy), and the vehicle is
-    back within 0.5 m of the setpoint 15 s later (measured 11.0 s). W4-08 glided it at 2 m/s,
-    so the controller saw the whole error only after 4.7 s (a 52 m one in the probe: 26 s).
-    The covariance covers the drift (fix round: a 6 m/s gust drives the vehicle beyond the 3 m/s
-    speed envelope, where it is not; the test used 6 m/s before)."""
-    run = Run(8.0, gust=(5.0, 0.0, 0.0))
+    back within 0.5 m of the setpoint 15 s later (measured 12.3 s). W4-08 glided it at 2 m/s,
+    so the controller saw the whole error only after 6.5 s (a 52 m one in the probe: 26 s).
+    Round 2 (review R-08B SF-3; the fix round had lowered the gust to 5 m/s): the wind sensor's
+    change widens the velocity envelope, so the covariance covers the drift (measured 0.35 / 0.53 of
+    3 sigma; 1df25b4: velocity 1.05, base 0.98), and position_trusted drops no later than at base,
+    before the true error reaches base's 1.9 m (measured 2.88 s and 1.35 m; 1df25b4: 5.46 s, 6.2 m)."""
+    run = Run(8.0, gust=(6.0, 0.0, 0.0))
     offset = run.true_pos[run.back - 1] - run.est_pos[run.back - 1]
-    assert np.linalg.norm(offset[0:2]) > 8.0 and abs(offset[2]) < 0.5
+    assert np.linalg.norm(offset[0:2]) > 10.0 and abs(offset[2]) < 0.5
+    lost = np.flatnonzero(run.lost)
+    flagged = next(k for k in lost if not run.status[k]['position_trusted'])
+    assert np.linalg.norm(run.est_pos[flagged] - run.true_pos[flagged]) < 1.9
     status = run.status[run.back]
     assert status['xy_reset_counter'] == 1 and status['z_reset_counter'] == 0
     assert np.linalg.norm(status['delta_xy'] - offset[0:2]) < 0.2
@@ -450,5 +462,17 @@ def test_g1_6_takeoff_from_a_roof_with_the_ground_input():
     dev = run.deviation()[run.lost]
     assert np.max(np.abs(dev[:, 2])) < 3.5
     assert np.min(run.true_pos[run.lost, 2]) < -4.0
+    run.assert_honest()
+
+
+def test_g1_6_cross_gust_in_cruise_stays_within_3_sigma():
+    """G1.6 (round 2, SF-3): a 5 m/s cross gust 1 s into a 20 s outage in the 10.4 m/s cruise. The
+    learned bias knows nothing of it in y; the wind sensor's change widens the velocity envelope, so
+    the estimate stays within 3 sigma (measured 0.53 / 0.59; 1df25b4: 1.18 / 1.27, outside on 26 %
+    of the steps) and position_trusted drops before the true error reaches 2 m (2.7 s, 1.65 m)."""
+    run = Run(20.0, speed=3.0, delay=6.0, gust=(0.0, 5.0, 0.0))
+    lost = np.flatnonzero(run.lost)
+    flagged = next(k for k in lost if not run.status[k]['position_trusted'])
+    assert np.linalg.norm(run.est_pos[flagged] - run.true_pos[flagged]) < 2.0
     run.assert_honest()
 

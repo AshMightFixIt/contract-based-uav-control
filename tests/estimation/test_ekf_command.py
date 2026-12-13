@@ -691,3 +691,46 @@ def test_while_landed_without_gps_the_estimate_does_not_sink_through_the_ground(
         truth.step(np.array([0.0, 0.0, G]), gps=False, accel=np.zeros(3))
     assert np.linalg.norm(truth.error()) < 0.1
 
+
+# --- the measured wind (round 2, review R-08B SF-3) -------------------------------------------------
+
+def test_set_wind_reads_the_raw_wind_dict():
+    """{'speed', 'direction'} as the benchmarks write it; anything unusable counts as no wind."""
+    ekf = make_ekf()
+    ekf.set_wind({'speed': 4.0, 'direction': 0.5})
+    assert ekf._wind == (4.0, 0.5)
+    ekf.set_wind({'speed': 2.0})
+    assert ekf._wind == (2.0, 0.0)
+    for bad in (None, {}, {'speed': float('nan')}, {'speed': -1.0}, {'speed': 'x'}, 3.0):
+        ekf.set_wind({'speed': 1.0})
+        ekf.set_wind(bad)
+        assert ekf._wind is None, bad
+
+
+def test_a_wind_change_without_gps_widens_the_velocity_envelope():
+    """The bias was learned in a 2 m/s wind along x; without GPS the wind sensor reads 6 m/s along
+    y: each horizontal velocity variance is at least (|w - w_learned| / 3)^2 = (6.32 / 3)^2, and the
+    horizontal speed envelope widens by the wind speed. Nothing changes with GPS, and the estimate
+    itself is not moved."""
+    truth = Truth()
+    ekf = truth.ekf
+    for _ in range(250):
+        ekf.set_wind({'speed': 2.0, 'direction': 0.0})
+        truth.step(np.zeros(3))
+    p_gps = np.diag(ekf.P).copy()
+    x_gps = ekf.x.copy()
+    assert ekf._speed_limit(0) == pytest.approx(3.0 + 2.0) and ekf._speed_limit(2) == 2.0
+    ekf.set_wind({'speed': 6.0, 'direction': np.pi / 2})
+    assert np.array_equal(np.diag(ekf.P), p_gps) and np.array_equal(ekf.x, x_gps)
+    truth.step(np.zeros(3), gps=False)
+    floor = (np.hypot(2.0, 6.0) / 3.0) ** 2
+    assert np.diag(ekf.P)[3:5] == pytest.approx([floor, floor])
+    assert np.diag(ekf.P)[5] < 0.2
+    assert ekf._speed_limit(1) == pytest.approx(3.0 + 6.0)
+    for _ in range(100):                              # without the sensor's change: no floor
+        ekf.set_wind({'speed': 2.0, 'direction': 0.0})
+        truth.step(np.zeros(3))
+    ekf.set_wind({'speed': 2.0, 'direction': 0.0})
+    truth.step(np.zeros(3), gps=False)
+    assert np.all(np.diag(ekf.P)[3:5] < 0.2)
+
