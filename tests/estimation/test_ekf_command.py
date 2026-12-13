@@ -734,3 +734,55 @@ def test_a_wind_change_without_gps_widens_the_velocity_envelope():
     truth.step(np.zeros(3), gps=False)
     assert np.all(np.diag(ekf.P)[3:5] < 0.2)
 
+
+# --- a hover thrust changed in flight (round 2, review R-08B H-3) -----------------------------------
+
+def test_a_hover_thrust_change_shifts_the_vertical_bias():
+    """The plant hovers at 0.6, the tiers at 0.5: the command model is 20 % strong, and the bias
+    learns +0.2 g. Retuned to 0.6, the same thrust now converts to hover, and set_hover_thrust
+    shifts the bias by (g + b)(old / new - 1) to 0 at once, its anchor too; the estimate then
+    follows the hovering truth through an outage. The first call only records the value."""
+    from contract_uav_core.frames import attitude_thrust_to_accel
+    truth = Truth(bias=(0.0, 0.0, 0.0))
+    ekf = truth.ekf
+    ekf.set_hover_thrust(0.5)
+    hover = 0.6                                       # the thrust that holds the truth
+    for _ in range(600):
+        truth.step(attitude_thrust_to_accel(np.zeros(3), hover, 0.5), accel=np.zeros(3))
+    assert ekf.command_bias[2] == pytest.approx(0.2 * G, abs=0.02)
+    for bad in (float('nan'), 0.0, -0.5):
+        ekf.set_hover_thrust(bad)
+    assert ekf.command_bias[2] == pytest.approx(0.2 * G, abs=0.02)
+    ekf.set_hover_thrust(0.6)
+    assert ekf.command_bias[2] == pytest.approx(0.0, abs=0.02)
+    assert ekf.command_bias_anchor[2] == pytest.approx(0.0, abs=0.02)
+    for _ in range(400):
+        truth.step(attitude_thrust_to_accel(np.zeros(3), hover, 0.6), gps=False, accel=np.zeros(3))
+    assert np.linalg.norm(truth.error()) < 0.3
+
+
+def test_the_core_passes_the_wind_and_the_hover_thrust():
+    """control_step tells the estimator the raw wind (SF-3) before its predict, and the active tier's
+    hover thrust with the command (H-3): a retuned tier shifts the learned vertical bias."""
+    from contract_uav_core.core import AdaptiveDroneController
+    ctrl = AdaptiveDroneController(dt=DT, use_horizon_planner=False)
+    target = np.array([0.0, 0.0, -5.0])
+    conditions = {'gps_satellites': 12.0, 'gps_hdop': 0.8, 'imu_temperature': 25.0, 'imu_calibrated': 1.0,
+                  'battery_voltage': 12.4, 'motor_temperature': 25.0, 'wind_speed': 1.0, 'disturbance': 0.2}
+    assert ctrl.pre_flight_check(conditions, {'target_position': target, 'waypoints': [target]})[0]
+    assert ctrl.start_mission()
+    raw = {'gps': {'position': target.copy(), 'velocity': np.zeros(3), 'valid': True, 'satellites': 12,
+                   'hdop': 0.8},
+           'imu': {'attitude': np.zeros(3), 'rates': np.zeros(3), 'valid': True, 'calibrated': True,
+                   'temperature': 25.0},
+           'battery': {'voltage': 12.4}, 'motors': {'temperature': 25.0},
+           'wind': {'speed': 3.0, 'direction': 1.0}}
+    _, telemetry = ctrl.control_step(raw)
+    assert ctrl.ekf._wind == (3.0, 1.0) and ctrl.ekf._hover_thrust == 0.5
+    ctrl.ekf.command_bias[2] = 1.0
+    for tier in ctrl.controller_switcher.controllers.values():
+        tier.hover_thrust = 0.6
+    del raw['wind']
+    ctrl.control_step(raw)
+    assert ctrl.ekf._wind is None and ctrl.ekf._hover_thrust == 0.6
+    assert ctrl.ekf.command_bias[2] == pytest.approx(1.0 + (G + 1.0) * (0.5 / 0.6 - 1.0), abs=0.05)

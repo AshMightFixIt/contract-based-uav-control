@@ -58,11 +58,12 @@ class Run:
     ground_z: the ground's z, and the setpoint's offset from START; landed_input: feed the
     estimator's set_landed() with the disarmed phase (SF-2).
     wind: a constant wind instead of the probe's; wind_sensor=False leaves 'wind' out of the
-    sensors (SF-3)."""
+    sensors (SF-3).
+    retune: (t, hover): the tiers' hover thrust is set to `hover` at time t, a tuning in flight (H-3)."""
 
     def __init__(self, outage, *, speed=None, delay=0.0, drag=0.05, gust=None, glitch=None,
                  takeoff=False, after=20.0, seed=1, plant_hover=0.5, core_hover=None,
-                 ground_z=0.0, landed_input=False, wind=None, wind_sensor=True):
+                 ground_z=0.0, landed_input=False, wind=None, wind_sensor=True, retune=None):
         from contract_uav_core.core import AdaptiveDroneController
         from contract_uav_core.interfaces import AttitudeThrustCommand
         from contract_uav_core.sim.quadrotor import QuadrotorParams, QuadrotorPlant
@@ -102,6 +103,9 @@ class Run:
                 window = self.t_loss is not None and self.t_loss <= t < self.t_loss + outage
                 gps = not window or glitch is not None
                 wind = wind_at(t) if fixed_wind is None else fixed_wind
+                if retune is not None and abs(t - retune[0]) < DT / 2:
+                    for tier in ctrl.controller_switcher.controllers.values():
+                        tier.hover_thrust = float(retune[1])
                 if gust is not None and self.t_loss is not None and self.t_loss + 1.0 <= t < self.t_loss + outage:
                     wind = np.array(gust, dtype=float)          # a change the bias has not learned
                 gps_position = s.position + rng.normal(0, 0.01, 3)
@@ -489,3 +493,17 @@ def test_g1_6_a_learned_wind_that_stops_unseen_stays_within_3_sigma():
     assert run.displacement_from_loss() > 15.0
     run.assert_honest()
 
+
+def test_g1_6_a_hover_thrust_retuned_in_flight_is_not_relearned():
+    """G1.6 (round 2, review R-08B H-3): the plant hovers at 0.6, the tiers start at 0.5 (a learned
+    bias of +1.9 m/s^2) and are retuned to 0.6 half a second before an 8 s outage, as W4-06's tuning
+    or a PX4 hover-thrust estimate would. The core passes the new hover thrust and the estimator
+    shifts the vertical bias by (g + b)(old / new - 1) at once (to -0.03): the vehicle stays within
+    1.5 m of where GPS was lost (measured 1.12 m, the PID's own transient at the retune) with
+    |vz| < 1 m/s (0.87). Left to relearn over 3 T, the stale bias made it climb 39 m at 7.8 m/s."""
+    run = Run(8.0, plant_hover=0.6, retune=(T_LOSS - 0.5, 0.6))
+    lost = np.flatnonzero(run.lost)
+    assert abs(run.status[lost[0]]['command_bias'][2]) < 0.3
+    assert np.max(np.abs(run.true_pos[lost, 2] - run.true_pos[lost[0], 2])) < 1.5
+    assert np.max(np.abs(run.true_vel[lost, 2])) < 1.0
+    run.assert_honest()

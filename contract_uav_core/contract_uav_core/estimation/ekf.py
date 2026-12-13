@@ -46,6 +46,7 @@ What W4-08b changed (closed loop without GPS):
   - SF-1: the held horizontal bias turns with the direction of travel.
   - SF-2: set_landed() is an explicit ground input.
   - SF-3: set_wind() widens the speed envelope by the measured wind and its change.
+  - H-3: set_hover_thrust() shifts the vertical bias when the hover thrust changes.
 """
 
 import math
@@ -350,6 +351,8 @@ class ContractAwareEKF:
         # the measured wind (speed, direction), now and when the horizontal bias was last learned (SF-3)
         self._wind: Optional[Tuple[float, float]] = None
         self._wind_learned: Optional[Tuple[float, float]] = None
+        # the hover thrust the commands are normalised with (H-3)
+        self._hover_thrust: Optional[float] = None
         # T5: the published position is self.x[0:3] + glide_offset while it glides back
         # (None otherwise); whether the GPS is recovering; the GPS state rows (0-5) used in
         # the last update, and ever
@@ -443,6 +446,32 @@ class ContractAwareEKF:
             self._wind = (speed, direction)
         else:
             self._wind = None
+
+    def set_hover_thrust(self, hover_thrust: float):
+        """The hover thrust the commands are normalised with (round 2, review R-08B H-3); the core
+        passes the active tier's every step, with set_command.
+
+        The command model scales the thrust by 1 / hover_thrust, so when the hover thrust changes in
+        flight (tuning, a PX4 hover-thrust estimate, battery sag) the vertical bias learned with the
+        old one is wrong by the change. In hover, where it was learned, the thrust is the true hover
+        h with h / old = 1 + b / g (b = command_bias z, NED), so the bias the new value needs is
+        (g + b) old / new - g, a shift of (g + b) (old / new - 1). It is applied to command_bias z
+        and its anchor at once, instead of relearning it over 3 T; the learning state is kept. The
+        first call only records the value. A non-positive or non-finite value is ignored.
+        """
+        if hover_thrust == self._hover_thrust:         # every step: unchanged
+            return
+        hover = float(hover_thrust)
+        if not (math.isfinite(hover) and hover > 0.0):
+            return
+        old, self._hover_thrust = self._hover_thrust, hover
+        if old is None:
+            return
+        shift = (GRAVITY + float(self.command_bias[2])) * (old / hover - 1.0)
+        limit = self.BIAS_LIMIT_Z
+        self.command_bias[2] = min(max(self.command_bias[2] + shift, -limit), limit)
+        self.command_bias_anchor[2] = min(max(self.command_bias_anchor[2] + shift, -limit), limit)
+        logger.info(f"EKF: hover thrust {old} -> {hover}; vertical bias shifted by {shift:.2f} m/s^2")
 
     def predict(self, dt: Optional[float] = None, *, accel_cmd: Optional[np.ndarray] = None):
         """
