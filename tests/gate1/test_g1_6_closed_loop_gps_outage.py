@@ -476,3 +476,16 @@ def test_g1_6_cross_gust_in_cruise_stays_within_3_sigma():
     assert np.linalg.norm(run.est_pos[flagged] - run.true_pos[flagged]) < 2.0
     run.assert_honest()
 
+
+def test_g1_6_a_learned_wind_that_stops_unseen_stays_within_3_sigma():
+    """G1.6 (round 2, SF-4): hovering in a steady 6 m/s wind (the bias holds its 0.92 m/s^2 of drag),
+    the wind stops 1 s into an 8 s outage and no wind sensor says so. The controller keeps leaning
+    into the wind that is gone and the vehicle drifts 20.5 m; the held bias's own variance
+    (|bias| / BIAS_HOLD_SIGMAS per second) covers it: 0.50 / 0.46 of 3 sigma. With that variance
+    9 x smaller (BIAS_HOLD_SIGMAS 6) it was 1.03 / 1.34: review R-08B found no closed-loop case
+    that noticed."""
+    run = Run(8.0, wind=(6.0, 0.0, 0.0), gust=(0.0, 0.0, 0.0), wind_sensor=False)
+    assert run.status[np.flatnonzero(run.lost)[0]]['command_bias'][0] > 0.8
+    assert run.displacement_from_loss() > 15.0
+    run.assert_honest()
+
