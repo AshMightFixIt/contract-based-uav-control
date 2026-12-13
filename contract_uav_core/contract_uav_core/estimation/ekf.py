@@ -1226,8 +1226,8 @@ class ContractAwareEKF:
         """sqrt(P_xx + P_yy) of the published position (get_covariance), in m."""
         var = self._cov[0][0] + self._cov[1][0]
         if self.glide_offset is not None:
-            var += self.glide_offset[0] ** 2 + self.glide_offset[1] ** 2
-        return float(np.sqrt(var))
+            var += float(self.glide_offset[0] ** 2 + self.glide_offset[1] ** 2)
+        return math.sqrt(var)
 
     def _epv(self) -> float:
         """sqrt(P_zz) of the published position (get_covariance), in m."""
