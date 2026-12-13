@@ -310,20 +310,33 @@ def test_g1_6_the_gps_climb_probe_no_longer_runs_away():
 
 # --- fix round (review R-08b) ----------------------------------------------------------------------
 
-@pytest.mark.parametrize("drag, speed, outage, base", [
-    (0.05, 10.0, 8.0, 18.7), (0.05, 10.0, 20.0, 85.8), (0.3, 4.5, 8.0, 9.4), (0.3, 4.5, 20.0, 44.7)])
-def test_g1_6_outage_in_steady_cruise_is_no_worse_than_base(drag, speed, outage, base):
-    """G1.6 (B-1): GPS lost in steady cruise, 6 s after the leg's speed has settled: 10.4 m/s on the
-    reference plant (the PID's 0.22 rad tilt against drag), 4.8 m/s with a plant drag of 0.3. The
-    bias held the cruise drag after the HOVER brake (3de3b82: 29.9 / 144.6 m and 28.2 / 84.7 m, the
-    error 2.7-4.4 x 3 sigma); now it goes back to its low-speed anchor as the vehicle slows. The
-    vehicle stays no farther from where GPS was lost than base did (`base`, 4a06fb3; measured 18.2,
-    35.9, 4.4 and 10.7 m), without a vertical runaway, and within 3 sigma throughout."""
+@pytest.mark.parametrize("drag, speed, outage, base, before", [
+    (0.05, 10.0, 8.0, 18.7, 18.2), (0.05, 10.0, 20.0, 85.8, 35.9), (0.05, 10.0, 40.0, 248.4, 61.0),
+    (0.3, 4.5, 8.0, 9.4, 4.4), (0.3, 4.5, 20.0, 44.7, 10.7)])
+def test_g1_6_outage_in_steady_cruise_stops_within_the_braking_distance(drag, speed, outage, base, before):
+    """G1.6 (B-1; round 2, review R-08B SF-1): GPS lost in steady cruise, 6 s after the leg's speed
+    has settled: 10.4 m/s on the reference plant (the PID's 0.22 rad tilt against drag), 4.8 m/s with
+    a plant drag of 0.3. The HOVER brake stops the vehicle, and it stays stopped: it gets no farther
+    from where GPS was lost than the braking distance (where its velocity along the leg first
+    reverses: 18.2 and 4.4 m) plus 2 m (the position hold's slow swing about the held estimate in the
+    heavy-drag plant, measured +0.9 m; on the reference plant +0), and after 20 s or more its true
+    horizontal speed is below 0.6 m/s (measured 0.09, 0.16 and 0.47 m/s). The held drag turns with
+    the direction of travel; held as a fixed NED vector it pushed the vehicle on along the leg after
+    the brake's overshoot (1df25b4, `before` m from the loss point: 35.9 and 61.0 m at 20 and 40 s,
+    still moving at 0.98 and 0.86 m/s; base 4a06fb3: `base` m). Without a vertical runaway, and
+    within 3 sigma throughout."""
     run = Run(outage, speed=3.0 if drag == 0.05 else 4.0, delay=6.0, drag=drag)
-    start = np.flatnonzero(run.lost)[0]
+    lost = np.flatnonzero(run.lost)
+    start = lost[0]
     v = np.linalg.norm(run.true_vel[:, 0:2], axis=1)
     assert v[start] > speed and abs(v[start] - v[start - 50]) < 0.2      # steady: < 0.2 m/s in 1 s
-    assert run.displacement_from_loss() < base
+    along = run.true_vel[lost, 0:2] @ (run.true_vel[start, 0:2] / v[start])
+    assert np.any(along <= 0.0)                                      # the brake stopped it
+    stop = lost[np.argmax(along <= 0.0)]
+    braking = np.linalg.norm(run.true_pos[stop, 0:2] - run.true_pos[start, 0:2])
+    assert run.displacement_from_loss() <= braking + 2.0
+    if outage >= 20.0:
+        assert v[lost[-1]] < 0.6
     assert np.max(np.abs(run.true_vel[run.lost, 2])) < 1.0
     run.assert_honest()
 

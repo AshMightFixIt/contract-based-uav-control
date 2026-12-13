@@ -608,3 +608,41 @@ def test_status_publishes_the_learning_state_and_the_outage_time():
     truth.step(np.zeros(3))
     assert np.array_equal(truth.ekf.get_status()['outage_time'], np.zeros(3))
 
+
+# --- the held bias turns with the direction of travel (round 2, review R-08B SF-1) ----------------
+
+def test_held_bias_turns_with_the_direction_of_travel():
+    """Drag is -k |v| v: learned cruising along +x, the scheduled part of the held bias points
+    along -x; flying along +y it points along -y, and back along -x it points along +x."""
+    truth, extra = drag_truth()
+    ekf = truth.ekf
+    b, a = ekf.command_bias, ekf.command_bias_anchor
+    d = (b - a)[0:2]
+    s = ekf._bias_speed[0]                            # learned at 8 m/s along +x, up to the GPS noise
+    assert ekf._held_bias(np.array([s, 0.0, 0.0]))[0:2] == pytest.approx(b[0:2].tolist(), abs=1e-3)
+    assert ekf._held_bias(np.array([-s, 0.0, 0.0]))[0:2] == pytest.approx((a[0:2] - d).tolist(), abs=1e-3)
+    assert ekf._held_bias(np.array([0.0, s, 0.0]))[0:2] == pytest.approx([a[0] - d[1], a[1] + d[0]], abs=1e-3)
+    f = (16.0 - 1.0) / (s * s - 1.0)                 # quadratic in the speed, as before
+    assert ekf._held_bias(np.array([0.0, -4.0, 0.0]))[0:2] == pytest.approx([a[0] + f * d[1], a[1] - f * d[0]],
+                                                                          abs=1e-3)
+
+
+def test_on_the_way_back_the_held_drag_pushes_against_the_motion():
+    """SF-1, open loop, in still air: GPS lost cruising at 8 m/s; the HOVER brake overshoots and the
+    vehicle flies back at 4 m/s for 8 s. With the held drag turned, the estimate follows; held as a
+    fixed NED vector it pushed along the leg on the way back and the estimate ran off (1df25b4).
+    The schedule is in ground speed and drag in airspeed: flying back into a 1 m/s wind the turned
+    bias is 0.3 m/s^2 short (8.7 m in these 8 s; about 30 m unturned), which its variance covers."""
+    def run(turn):
+        truth, extra = drag_truth(wind=(0.0, 0.0))
+        ekf = truth.ekf
+        if not turn:
+            ekf._bias_heading = None
+        for _ in range(700):                          # brake at 2 m/s^2 to -4 m/s, then hold it
+            push = np.array([max(-2.0, (-4.0 - truth.vel[0]) / DT), 0.0, 0.0])
+            command = push - extra(truth.vel)
+            truth.step(command, gps=False, accel=command + extra(truth.vel))
+        return np.linalg.norm(truth.error())
+    assert run(True) < 1.0
+    assert run(False) > 5.0
+

@@ -43,6 +43,7 @@ What W4-08b changed (closed loop without GPS):
   - NB-1: the vertical bias (a hover-thrust error) is learned only in near-steady
     vertical flight and held unscheduled; until a channel's bias has been learned,
     its held uncertainty is sized to the bias bound; the learning state is published.
+  - SF-1: the held horizontal bias turns with the direction of travel.
 """
 
 import math
@@ -189,6 +190,10 @@ class ContractAwareEKF:
     # at the speed it was learned at, the anchor at or below LOW_SPEED (_held_bias). In hover it is
     # the learned bias itself. Without an anchor yet, it is zero (no wind). (Round 2: the vertical
     # bias is no longer scheduled, see VERTICAL_LEARN_SPEED; its anchor is the bias itself.)
+    # Drag is also a vector along the airspeed: round 2 (review R-08B SF-1) turns the scheduled part
+    # with the direction of travel, from the heading it was learned at to the estimated one. Held
+    # as a fixed NED vector, it pushed the wrong way on the way back after the brake's overshoot,
+    # and at 10.4 m/s the vehicle ran 35.9 m off in 20 s and 61.0 m in 40 s, still moving.
     LOW_SPEED = 1.0                       # m/s
     # And the held bias may be wrong by up to its own size (wind change, a drag law other than
     # quadratic): its velocity variance also grows by (max(|bias|, |anchor|) / BIAS_HOLD_SIGMAS)^2
@@ -325,6 +330,8 @@ class ContractAwareEKF:
         # learned in flight, and the floor of its held sigma, bound / 3 * r(t) (NB-1)
         self._learned_time = [0.0, 0.0]
         self._unlearned_sigma = [self.BIAS_LIMIT_XY / 3.0, self.BIAS_LIMIT_Z / 3.0]
+        # the unit vector of the horizontal velocity the bias was last learned at (SF-1)
+        self._bias_heading: Optional[Tuple[float, float]] = None
         # T5: the published position is self.x[0:3] + glide_offset while it glides back
         # (None otherwise); whether the GPS is recovering; the GPS state rows (0-5) used in
         # the last update, and ever
@@ -480,10 +487,11 @@ class ContractAwareEKF:
 
     def _held_bias(self, velocity) -> List[float]:
         """The bias predict adds without GPS velocity. Horizontally (fix round, B-1): the anchor
-        (learned below LOW_SPEED) plus f (learned - anchor), f = (s^2 - L^2) / (s_l^2 - L^2) clipped
+        (learned below LOW_SPEED) plus f R (learned - anchor), f = (s^2 - L^2) / (s_l^2 - L^2) clipped
         to [0, 1], s the estimated speed |v_xy|, s_l the speed the bias was last learned at,
-        L = LOW_SPEED; f = 1 if s_l <= L. Quadratic, as drag is in the airspeed. Vertically the
-        learned bias itself (round 2, NB-1: a hover-thrust error)."""
+        L = LOW_SPEED; f = 1 if s_l <= L. Quadratic, as drag is in the airspeed; R turns it from the
+        heading it was learned at to the estimated heading (round 2, SF-1), as drag turns with the
+        velocity. Vertically the learned bias itself (round 2, NB-1: a hover-thrust error)."""
         b = self.command_bias.tolist()
         held = list(b)
         learned2 = self._bias_speed[0] * self._bias_speed[0]
@@ -493,6 +501,12 @@ class ContractAwareEKF:
             speed2 = velocity[0] * velocity[0] + velocity[1] * velocity[1]
             f = min(max((speed2 - low) / (learned2 - low), 0.0), 1.0)
             dx, dy = f * (b[0] - anchor[0]), f * (b[1] - anchor[1])
+            if f > 0.0 and self._bias_heading is not None:
+                speed = math.sqrt(speed2)
+                ux, uy = self._bias_heading
+                c = (ux * velocity[0] + uy * velocity[1]) / speed     # cos and sin of the turn
+                s = (ux * velocity[1] - uy * velocity[0]) / speed
+                dx, dy = c * dx - s * dy, s * dx + c * dy
             held[0], held[1] = anchor[0] + dx, anchor[1] + dy
         return held
 
@@ -1040,6 +1054,7 @@ class ContractAwareEKF:
         clipped to BIAS_LIMIT_XY (horizontal norm) and BIAS_LIMIT_Z (fix round, S-2).
         Round 2: the vertical axis is learned only while |v_z| < VERTICAL_LEARN_SPEED, and the
         learning time per channel is counted (BIAS_LEARNED_TIME; NB-1).
+        Kept with the horizontal bias: the heading it was learned at (SF-1).
         """
         dt, T = self.last_dt, self.COMMAND_BIAS_TIME
         grounded = (self.x[2] > -self.GROUND_CLEARANCE
@@ -1068,11 +1083,13 @@ class ContractAwareEKF:
         if not learned:
             return
         anchor = self.command_bias_anchor.tolist()
-        if learned & 3 == 3:            # the speed it was learned at, and the anchor (B-1)
+        if learned & 3 == 3:            # the speed and heading it was learned at, the anchor (B-1)
             speed = math.hypot(v[0], v[1])
             self._bias_speed[0] = speed
             if speed < self.LOW_SPEED:
                 anchor[0], anchor[1] = bias[0], bias[1]
+            else:
+                self._bias_heading = (v[0] / speed, v[1] / speed)
             self._learned_time[0] += dt
             if self._unlearned_sigma[0] > 0.0:
                 self._count_learning(0)
