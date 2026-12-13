@@ -51,20 +51,25 @@ class Run:
     plant's drag coefficient (kg/m). gust: a wind the estimator cannot see, from 1 s into the
     outage. glitch: instead of an outage, the GPS stays valid but its x is off by this many metres.
     takeoff: start on the ground at z = 0 with the core running and the plant disarmed (thrust 0)
-    for 10 s, and lose GPS 2 s after arming (review R-08b S-2)."""
+    for 10 s, and lose GPS 2 s after arming (review R-08b S-2).
+    W4-08b round 2: plant_hover is the plant's hover thrust and core_hover the tiers' (None: their
+    default 0.5), a hover-thrust error when they differ (NB-1)."""
 
     def __init__(self, outage, *, speed=None, delay=0.0, drag=0.05, gust=None, glitch=None,
-                 takeoff=False, after=20.0, seed=1):
+                 takeoff=False, after=20.0, seed=1, plant_hover=0.5, core_hover=None):
         from contract_uav_core.core import AdaptiveDroneController
         from contract_uav_core.interfaces import AttitudeThrustCommand
         from contract_uav_core.sim.quadrotor import QuadrotorParams, QuadrotorPlant
         logging.disable(logging.WARNING)
         try:
             ctrl = AdaptiveDroneController(dt=DT)
+            if core_hover is not None:
+                for tier in ctrl.controller_switcher.controllers.values():
+                    tier.hover_thrust = float(core_hover)
             assert ctrl.pre_flight_check(GOOD, {'target_position': START, 'waypoints': [START]})[0]
             assert ctrl.start_mission()
             ctrl.command_hover(START)
-            plant = QuadrotorPlant(QuadrotorParams(mass=2.0, hover_thrust=0.5, max_thrust=1.0,
+            plant = QuadrotorPlant(QuadrotorParams(mass=2.0, hover_thrust=plant_hover, max_thrust=1.0,
                                                    attitude_time_constant=0.1, drag_coefficient=drag),
                                    position=(0.0, 0.0, 0.0) if takeoff else START)
             rng = np.random.default_rng(seed)
@@ -341,10 +346,73 @@ def test_g1_6_takeoff_after_standing_on_the_ground_does_not_run_away():
     off; GPS is lost 2 s after arming. The bias is neither learned on the ground nor unbounded
     (3de3b82: +8.8 m/s^2 learned, then 69.5 m up at 12.5 m/s; base: into the ground). The vertical
     deviation from the hover setpoint stays below 3.5 m (measured 2.7 m), |vz| < 3 m/s, within 3
-    sigma."""
+    sigma. Round 2 (review R-08B NB-1): the vertical bias is learned only below 2 m/s of vertical
+    speed, so the climb's drag (up to 5.8 m/s) is not held as a bias (learned at all speeds and held,
+    +0.22 m/s^2 of it sank the vehicle 6.3 m); it is not learned yet at the loss, and the
+    estimator says so (test_g1_6_takeoff_with_a_hover_thrust_error_is_honest_and_flagged)."""
     run = Run(8.0, takeoff=True)
     dev = run.deviation()[run.lost]
     assert np.max(np.abs(dev[:, 2])) < 3.5
     assert np.max(np.abs(run.true_vel[run.lost, 2])) < 3.0
     assert np.min(run.true_pos[run.lost, 2]) < -1.0                  # airborne, not on the ground
+    assert not run.status[np.flatnonzero(run.lost)[0]]['bias_learned']
     run.assert_honest()
+
+
+# --- round 2 (review R-08B) ------------------------------------------------------------------------
+
+# (plant hover thrust, the tiers' hover thrust): an x500 whose core is set to the SITL's 0.728 while
+# it hovers at PX4's 0.60, the reverse, and the core's default 0.5 against 0.6 (W4-06 will make the
+# hover thrust a parameter, so the estimator must stay honest when it is off by tens of percent)
+HOVER_ERRORS = [(0.6, 0.728), (0.728, 0.6), (0.5, 0.6)]
+
+
+@pytest.mark.parametrize("plant, core", HOVER_ERRORS)
+def test_g1_6_hover_outage_with_a_hover_thrust_error_stays_put(plant, core):
+    """G1.6 (round 2, NB-1): an 8 s hover outage with the plant's hover thrust 17-21 % off the
+    tiers'. The vertical bias learned in hover (-1.75, +2.04, -1.66 m/s^2; (plant / core - 1) g is
+    -1.73, +2.09, -1.63) holds the vehicle: it moves less than 2.5 m vertically from where GPS was
+    lost (measured 0.45, 2.03, 0.42 m; with plant 0.728 / core 0.6 the PID cannot hold height even
+    with GPS and swings 1-3 m low, review R-08B H-8), |true vz| < 1 m/s (0.22, 0.33, 0.20), no
+    ground contact (at least 1 m up; lowest 3.57 m), within 3 sigma (0.01-0.02), and
+    position_trusted drops before the true error reaches 0.5 m (at 2.8-3.1 s, 0.14-0.22 m).
+    Base 4a06fb3 climbed 25 m at 9 m/s with plant 0.728 / core 0.6."""
+    run = Run(8.0, plant_hover=plant, core_hover=core)
+    lost = np.flatnonzero(run.lost)
+    assert run.status[lost[0]]['bias_learned']
+    assert run.status[lost[0]]['command_bias'][2] == pytest.approx((plant / core - 1.0) * 9.81, abs=0.15)
+    assert np.max(np.abs(run.true_pos[lost, 2] - run.true_pos[lost[0], 2])) < 2.5
+    assert np.max(np.abs(run.true_vel[lost, 2])) < 1.0
+    assert np.max(run.true_pos[lost, 2]) < -1.0
+    flagged = next(k for k in lost if not run.status[k]['position_trusted'])
+    assert np.linalg.norm(run.est_pos[flagged] - run.true_pos[flagged]) < 0.5
+    run.assert_honest()
+
+
+@pytest.mark.parametrize("plant, core", HOVER_ERRORS)
+def test_g1_6_takeoff_with_a_hover_thrust_error_is_honest_and_flagged(plant, core):
+    """G1.6 (round 2, NB-1): the take-off above with a 17-21 % hover-thrust error, GPS lost 2 s after
+    arming. The vertical bias is learned only in near-steady vertical flight (|v_z| < 2 m/s) and this
+    take-off climbs at up to 5.8 m/s until just before the loss, so the error is not known yet, and
+    the estimator says so: bias_learned is False at the loss and the held vertical bias's sigma is
+    the bound's (BIAS_LIMIT_Z / 3), so the estimate stays within 3 sigma (measured 0.35-0.39;
+    1df25b4, whose sigma was sized to the third of the error it had learned: 1.34 and 1.55 x 3 sigma
+    with the plant at 0.6 and 0.5), and position_trusted drops before the true error reaches 4.5 m
+    (2.2 s after the loss, at 2.8-3.7 m; 1df25b4: 5.46 s, at 21 m) and before any ground contact.
+    The estimator alone cannot hold the vehicle here: the 1.7-2.1 m/s^2 it does not know yet climbs
+    41-43 m in the 8 s with the plant's hover below the core's (1df25b4: 41 m), and reaches the
+    ground 2.66 s after the loss at 4.7 m/s with it above (1df25b4: 2.8 s, 4.5 m/s; base: 2.1 s,
+    8.2 m/s). That needs the take-off phase to react (W4-06: hold the climb thrust or land while
+    bias_learned is False), so the trajectory is not asserted here: the flags are."""
+    run = Run(8.0, takeoff=True, plant_hover=plant, core_hover=core)
+    lost = np.flatnonzero(run.lost)
+    status = run.status[lost[0]]
+    assert not status['bias_learned'] and status['bias_learned_time'][1] < 1.0
+    assert status['outage_time'][2] < 0.1
+    flagged = next(k for k in lost if not run.status[k]['position_trusted'])
+    assert np.linalg.norm(run.est_pos[flagged] - run.true_pos[flagged]) < 4.5
+    ground = np.flatnonzero(run.true_pos[lost, 2] >= -0.02)
+    assert len(ground) == 0 or lost[ground[0]] > flagged
+    assert run.status[flagged]['outage_time'][2] > 1.0
+    run.assert_honest()
+

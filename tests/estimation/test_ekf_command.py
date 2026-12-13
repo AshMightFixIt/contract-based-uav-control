@@ -510,3 +510,101 @@ def test_covariance_covers_a_held_bias_that_vanishes():
                     max(abs(truth.error()[i]) / (3 * np.sqrt(P[i, i])) for i in range(3)))
     assert np.linalg.norm(truth.ekf.get_state()['velocity'] - truth.vel) > 7.0
     assert worst <= 1.0
+
+
+# --- round 2 (review R-08B) -------------------------------------------------------------------------
+
+def unlearned_fraction(t, T=1.0):
+    """What the critically damped observer leaves of a constant bias after t of learning."""
+    return np.exp(-t / T) * (1.0 + t / T)
+
+
+def test_vertical_bias_is_learned_only_in_near_steady_vertical_flight():
+    """NB-1: a climb faster than VERTICAL_LEARN_SPEED (2 m/s) teaches the vertical bias nothing (its
+    drag is not a hover-thrust error: a take-off at 5.8 m/s learned +0.22 m/s^2 of it, and held that
+    sank the vehicle 6.3 m); the horizontal still learns. Slower, it is learned."""
+    truth = Truth(bias=(0.2, 0.0, 0.5), velocity=(0.0, 0.0, -3.0))
+    command = np.array([-0.2, 0.0, -0.5])            # the truth climbs at a steady 3 m/s
+    for _ in range(250):
+        truth.step(command)
+    ekf = truth.ekf
+    assert ekf.command_bias[2] == 0.0 and ekf.get_status()['bias_learned_time'][1] == 0.0
+    assert ekf.command_bias[0] == pytest.approx(0.2, abs=0.02)
+    truth.vel = np.array([0.0, 0.0, -1.5])            # a PX4-style take-off speed (MPC_TKO_SPEED)
+    for _ in range(300):
+        truth.step(command)
+    assert ekf.command_bias[2] == pytest.approx(0.5, abs=0.02)
+
+
+def test_vertical_bias_learned_while_climbing_is_held_at_any_vertical_speed():
+    """NB-1: the vertical bias is not scheduled by |v_z| (a hover-thrust error does not depend on
+    the speed). Learned in a 1.5 m/s climb, it is held in full once the HOVER brake has stopped the
+    climb: the estimate follows the truth. Scheduled as in 1df25b4, it went to its never-learned
+    low-speed anchor (0) and the estimate ran off."""
+    def run(scheduled):
+        truth = Truth(bias=(0.0, 0.0, 1.7), velocity=(0.0, 0.0, -1.5))
+        for _ in range(500):
+            truth.step(np.array([0.0, 0.0, -1.7]))   # the climb, the controller balancing the error
+        ekf = truth.ekf
+        assert ekf.command_bias[2] == pytest.approx(1.7, abs=0.05)
+        if scheduled:                                 # 1df25b4: anchor + f (b - anchor), f by |v_z|
+            original = ekf._held_bias
+            ekf._held_bias = lambda v: (lambda h: h[:2] + [ekf.command_bias_anchor[2] + min(max(
+                (v[2] ** 2 - 1.0) / (1.5 ** 2 - 1.0), 0.0), 1.0) * (ekf.command_bias[2] - 0.0)])(original(v))
+            ekf.command_bias_anchor[2] = 0.0
+        for _ in range(400):                          # 8 s: brake the climb at 1 m/s^2, then hover
+            brake = np.array([0.0, 0.0, min(1.0, -truth.vel[2] / DT)])
+            truth.step(brake - np.array([0.0, 0.0, 1.7]), gps=False, accel=brake)
+        return abs(truth.error()[2])
+    assert run(False) < 0.5
+    assert run(True) > 5.0
+
+
+def test_until_learned_the_held_bias_sigma_is_sized_to_the_bound():
+    """NB-1: 1 s after the first fix only 26 % of a hover-thrust error is learned; until the bias
+    has been learned for BIAS_LEARNED_TIME (3 T) its held sigma is the bound's, BIAS_LIMIT_Z / 3,
+    times the unlearned fraction, so 3 sigma covers the rest (1df25b4 sized it to |bias| / 2, and
+    a take-off left 1.3-1.6 x 3 sigma). bias_learned turns True at 3 T, and the floor ends there."""
+    def run(floor):
+        truth = Truth(bias=(0.0, 0.0, 1.7))
+        ekf = truth.ekf
+        command = np.array([0.0, 0.0, -1.7])
+        for _ in range(51):                           # 1 s of learning (the first step starts it)
+            truth.step(command)
+        status = ekf.get_status()
+        assert not status['bias_learned'] and status['bias_learned_time'] == pytest.approx([1.0, 1.0])
+        assert ekf.command_bias[2] == pytest.approx(1.7 * (1 - unlearned_fraction(1.0)), abs=0.05)
+        assert ekf._bias_hold_sigma(2) == pytest.approx(ekf.BIAS_LIMIT_Z / 3 * unlearned_fraction(1.0))
+        if not floor:
+            ekf._unlearned_sigma = [0.0, 0.0]
+        worst = 0.0
+        for _ in range(400):                          # 8 s without GPS, the error still there
+            truth.step(command, gps=False)
+            P = ekf.get_covariance()
+            worst = max(worst, abs(truth.error()[2]) / (3 * np.sqrt(P[2, 2])))
+        return worst
+    assert run(True) <= 1.0
+    assert run(False) > 1.0
+    truth = Truth(bias=(0.0, 0.0, 1.7))
+    for _ in range(151):
+        truth.step(np.array([0.0, 0.0, -1.7]))
+    assert truth.ekf.get_status()['bias_learned'] and truth.ekf._unlearned_sigma == [0.0, 0.0]
+
+
+def test_status_publishes_the_learning_state_and_the_outage_time():
+    """NB-1 (c), review R-08B H-4: bias_learned, bias_learned_time per channel and outage_time per
+    axis (the time without GPS velocity, which the hold's variance grows with)."""
+    truth = Truth()
+    for _ in range(26):
+        truth.step(np.zeros(3))
+    status = truth.ekf.get_status()
+    assert status['bias_learned_time'] == pytest.approx([0.5, 0.5]) and not status['bias_learned']
+    assert np.array_equal(status['outage_time'], np.zeros(3))
+    for _ in range(100):
+        truth.step(np.zeros(3), gps=False)
+    status = truth.ekf.get_status()
+    assert status['outage_time'] == pytest.approx([1.98] * 3)      # counted from the step after the loss
+    assert status['bias_learned_time'] == pytest.approx([0.5, 0.5])
+    truth.step(np.zeros(3))
+    assert np.array_equal(truth.ekf.get_status()['outage_time'], np.zeros(3))
+

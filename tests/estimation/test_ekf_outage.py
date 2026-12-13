@@ -148,6 +148,21 @@ def test_untrusted_flag_follows_eph():
         assert ekf.get_status()['eph'] == pytest.approx(eph)
 
 
+def test_untrusted_flag_follows_epv_too():
+    """W4-08b round 2 (review R-08B NB-1): a hover-thrust error not yet learned moves the vehicle
+    vertically only, so the position is also untrusted once epv > POSITION_UNTRUSTED_EPV (3.5 m,
+    the per-axis sigma at which eph reaches its 5 m)."""
+    ekf = make_ekf()
+    assert ekf.POSITION_UNTRUSTED_EPV == pytest.approx(ekf.POSITION_UNTRUSTED_EPH / np.sqrt(2.0), abs=0.05)
+    for epv, trusted in [(3.49, True), (3.51, False)]:
+        P = np.eye(12) * 0.01
+        P[2, 2] = epv ** 2
+        ekf.P = P
+        ekf.update({}, {'gps': NO_GPS, 'imu': IMU}, 0.0)
+        assert ekf.position_trusted is trusted
+        assert ekf.get_status()['epv'] == pytest.approx(epv) and ekf.get_status()['eph'] < 1.0
+
+
 def test_dead_reckoning_adds_the_extra_process_noise():
     flight = Flight([0.0, 0.0, 0.0])
     flight.fly(2.0)

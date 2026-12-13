@@ -39,6 +39,10 @@ What W4-08b changed (closed loop without GPS):
   the last learned one and a low-speed anchor, its error grows the velocity
   variance, and the envelope widens to the speeds flown (B-1); it is bounded
   and not learned near the ground (S-2).
+- Round 2 (review R-08B):
+  - NB-1: the vertical bias (a hover-thrust error) is learned only in near-steady
+    vertical flight and held unscheduled; until a channel's bias has been learned,
+    its held uncertainty is sized to the bias bound; the learning state is published.
 """
 
 import math
@@ -157,15 +161,34 @@ class ContractAwareEKF:
     # "below 0.5 m" too), or while the command asks for less than half the hover's specific force
     # (idle, landing, or not yet flying; a_z > g / 2).
     GROUND_CLEARANCE = 0.5                # m
+    # Round 2 (review R-08B NB-1). The vertical bias is mostly a hover-thrust error, which does not
+    # depend on the speed: it is not scheduled by |v_z| (with the schedule, a take-off that climbs
+    # straight through LOW_SPEED never learned the anchor, and the learned hover error was dropped).
+    # What does depend on the vertical speed is the vertical drag the command model leaves out: a
+    # take-off climbing at up to 5.8 m/s learned +0.22 m/s^2 of it with matched hover thrust, and
+    # held unscheduled that sank the vehicle 6.3 m in an 8 s outage. So the vertical bias is learned
+    # only in near-steady vertical flight, |v_z| < VERTICAL_LEARN_SPEED: there the reference plant's
+    # vertical drag is below 0.1 m/s^2, and a PX4-style take-off (MPC_TKO_SPEED 1.5 m/s) still
+    # learns while it climbs.
+    VERTICAL_LEARN_SPEED = 2.0            # m/s
+    # A channel's bias (horizontal, vertical) counts as learned once it has been learned in flight
+    # for BIAS_LEARNED_TIME (3 T: the observer then holds 80 % of a constant bias). Before that the
+    # unlearned part of a bias up to the bound (BIAS_LIMIT_XY, BIAS_LIMIT_Z) is unknown: the
+    # critically damped observer leaves the fraction r(t) = e^(-t/T) (1 + t/T) of a constant bias
+    # after t of learning (1 at t = 0, 0.59 at 1.4 T, 0.2 at 3 T), so until learned the held bias's
+    # sigma is at least bound / 3 * r(t) (_count_learning). 2 s after arming only 33-41 % of a
+    # hover-thrust error had been learned, and a sigma sized to that (|bias| / 2) left the vehicle
+    # 1.3-1.6 x 3 sigma off.
+    BIAS_LEARNED_TIME = 3.0 * COMMAND_BIAS_TIME   # s
     # Held without GPS, the bias must stay right as the speed changes (fix round, review R-08b
     # B-1). It is mostly drag, which goes with the square of the airspeed: learned while
     # cruising at 10 m/s it held -1.9 m/s^2 after the GPS-loss HOVER had stopped the vehicle, and
-    # the controller flew on at cruise speed. So, per channel (horizontal by |v_xy|, vertical by
-    # |v_z|), the bias is also kept as it was last learned below LOW_SPEED (the anchor: wind
-    # drag, a hover-thrust error), and the bias held is scheduled between the anchor and the
-    # last learned one by the square of the estimated speed: the learned bias at the speed it
-    # was learned at, the anchor at or below LOW_SPEED (_held_bias). In hover it is the learned
-    # bias itself. Without an anchor yet, it is zero (no wind).
+    # the controller flew on at cruise speed. So, horizontally, the bias is also kept as it was
+    # last learned below LOW_SPEED (the anchor: wind drag), and the bias held is scheduled between
+    # the anchor and the last learned one by the square of the estimated speed: the learned bias
+    # at the speed it was learned at, the anchor at or below LOW_SPEED (_held_bias). In hover it is
+    # the learned bias itself. Without an anchor yet, it is zero (no wind). (Round 2: the vertical
+    # bias is no longer scheduled, see VERTICAL_LEARN_SPEED; its anchor is the bias itself.)
     LOW_SPEED = 1.0                       # m/s
     # And the held bias may be wrong by up to its own size (wind change, a drag law other than
     # quadratic): its velocity variance also grows by (max(|bias|, |anchor|) / BIAS_HOLD_SIGMAS)^2
@@ -179,8 +202,14 @@ class ContractAwareEKF:
     # this many more times the step's process noise (the legacy 2 Q).
     DEAD_RECKONING_EXTRA_Q = 2.0
     # The position is flagged untrusted once its horizontal uncertainty
-    # eph = sqrt(P_xx + P_yy) (PX4's eph convention) exceeds this (T4).
+    # eph = sqrt(P_xx + P_yy) (PX4's eph convention) exceeds this (T4) ...
     POSITION_UNTRUSTED_EPH = 5.0  # m
+    # ... or its vertical one, epv = sqrt(P_zz), exceeds this (round 2, NB-1: a hover-thrust error
+    # not yet learned at take-off moves the vehicle vertically only): 3.5 m, about 5 / sqrt(2), the
+    # per-axis sigma at which eph reaches its threshold. Taking off with the plant hovering at 0.728
+    # and the tiers at 0.6, GPS lost 2 s after arming, it drops at a 3.7 m true error, 0.4 s before
+    # ground contact (with 5 m: at 5.0 m, after contact).
+    POSITION_UNTRUSTED_EPV = 3.5  # m
 
     # mode='passthrough' (T7, decision D7): the accuracy keys in sensors['gps'] (PX4
     # vehicle_local_position: 1-sigma, eph and evh horizontal as sqrt(var_N + var_E), epv and evv
@@ -292,6 +321,10 @@ class ContractAwareEKF:
         self._bias_speed = [0.0, 0.0]
         self._speed_seen = [0.0, 0.0, 0.0]
         self._outage_time = [0.0, 0.0, 0.0]
+        # Round 2 (review R-08B): per channel (horizontal, vertical) the time the bias has been
+        # learned in flight, and the floor of its held sigma, bound / 3 * r(t) (NB-1)
+        self._learned_time = [0.0, 0.0]
+        self._unlearned_sigma = [self.BIAS_LIMIT_XY / 3.0, self.BIAS_LIMIT_Z / 3.0]
         # T5: the published position is self.x[0:3] + glide_offset while it glides back
         # (None otherwise); whether the GPS is recovering; the GPS state rows (0-5) used in
         # the last update, and ever
@@ -440,32 +473,34 @@ class ContractAwareEKF:
 
     def _bias_hold_sigma(self, i: int) -> float:
         """How fast the held bias's error may grow the velocity error of axis i, 1 sigma, m/s^2
-        (fix round, B-1): max(|bias|, |anchor|) / BIAS_HOLD_SIGMAS."""
-        return max(abs(float(self.command_bias[i])),
-                   abs(float(self.command_bias_anchor[i]))) / self.BIAS_HOLD_SIGMAS
+        (fix round, B-1): max(|bias|, |anchor|) / BIAS_HOLD_SIGMAS, and at least the unlearned part
+        of a bias up to the bound, bound / 3 * r(t) (round 2, NB-1; BIAS_LEARNED_TIME)."""
+        held = max(abs(float(self.command_bias[i])), abs(float(self.command_bias_anchor[i])))
+        return max(held / self.BIAS_HOLD_SIGMAS, self._unlearned_sigma[0 if i < 2 else 1])
 
     def _held_bias(self, velocity) -> List[float]:
-        """The bias predict adds without GPS velocity (fix round, B-1): per channel, the anchor
+        """The bias predict adds without GPS velocity. Horizontally (fix round, B-1): the anchor
         (learned below LOW_SPEED) plus f (learned - anchor), f = (s^2 - L^2) / (s_l^2 - L^2) clipped
-        to [0, 1], s the estimated speed (|v_xy|, |v_z|), s_l the speed the bias was last learned at,
-        L = LOW_SPEED; f = 1 if s_l <= L. Quadratic, as drag is in the airspeed."""
-        b, anchor = self.command_bias.tolist(), self.command_bias_anchor.tolist()
-        low = self.LOW_SPEED * self.LOW_SPEED
+        to [0, 1], s the estimated speed |v_xy|, s_l the speed the bias was last learned at,
+        L = LOW_SPEED; f = 1 if s_l <= L. Quadratic, as drag is in the airspeed. Vertically the
+        learned bias itself (round 2, NB-1: a hover-thrust error)."""
+        b = self.command_bias.tolist()
         held = list(b)
-        for rows, speed2, learned in (((0, 1), velocity[0] ** 2 + velocity[1] ** 2, self._bias_speed[0]),
-                                      ((2,), velocity[2] ** 2, self._bias_speed[1])):
-            learned2 = learned * learned
-            if learned2 <= low:
-                continue
+        learned2 = self._bias_speed[0] * self._bias_speed[0]
+        low = self.LOW_SPEED * self.LOW_SPEED
+        if learned2 > low:
+            anchor = self.command_bias_anchor.tolist()
+            speed2 = velocity[0] * velocity[0] + velocity[1] * velocity[1]
             f = min(max((speed2 - low) / (learned2 - low), 0.0), 1.0)
-            for i in rows:
-                held[i] = anchor[i] + f * (b[i] - anchor[i])
+            dx, dy = f * (b[0] - anchor[0]), f * (b[1] - anchor[1])
+            held[0], held[1] = anchor[0] + dx, anchor[1] + dy
         return held
 
     def _speed_limit(self, i: int) -> float:
         """The speed envelope of axis i: NO_GPS_SPEED_LIMIT, or the largest speed flown on it with
         GPS velocity if larger (fix round, B-1)."""
         return max(self.NO_GPS_SPEED_LIMIT[i], self._speed_seen[i])
+
 
     def process_noise(self, dt: float) -> np.ndarray:
         """The process noise of a step of dt seconds (T4).
@@ -926,7 +961,8 @@ class ContractAwareEKF:
         if self.command_available:          # after a reset, so the reset itself teaches nothing
             self._observe_command_bias(observed_before)
 
-        self.position_trusted = bool(self._eph() <= self.POSITION_UNTRUSTED_EPH)
+        self.position_trusted = bool(self._eph() <= self.POSITION_UNTRUSTED_EPH
+                                     and self._epv() <= self.POSITION_UNTRUSTED_EPV)
 
     def _px4_reset_counters(self, sensors: Dict[str, any]) -> Dict[str, float]:
         """PX4's reset counters in sensors['gps'] (pass-through, T2): {channel: value} of those
@@ -1002,6 +1038,8 @@ class ContractAwareEKF:
         a step without one. Not learned where the vehicle may be on the ground (z within
         GROUND_CLEARANCE of 0, or a command below half the hover's specific force), and
         clipped to BIAS_LIMIT_XY (horizontal norm) and BIAS_LIMIT_Z (fix round, S-2).
+        Round 2: the vertical axis is learned only while |v_z| < VERTICAL_LEARN_SPEED, and the
+        learning time per channel is counted (BIAS_LEARNED_TIME; NB-1).
         """
         dt, T = self.last_dt, self.COMMAND_BIAS_TIME
         grounded = (self.x[2] > -self.GROUND_CLEARANCE
@@ -1010,11 +1048,14 @@ class ContractAwareEKF:
         v = self.x[3:6].tolist()
         w = v if fresh else list(self._bias_velocity)
         bias = self.command_bias.tolist()
+        steady = -self.VERTICAL_LEARN_SPEED < v[2] < self.VERTICAL_LEARN_SPEED
+        learned = 0                     # bit i: axis i learned in this update
         for i in range(3):
-            if self.velocity_observed[i] and observed_before[i] and not fresh:
+            if self.velocity_observed[i] and observed_before[i] and not fresh and (i < 2 or steady):
                 e = v[i] - w[i]
                 w[i] += 2.0 * dt / T * e
                 bias[i] += dt / (T * T) * e
+                learned |= 1 << i
             else:
                 w[i] = v[i]
         horizontal = math.hypot(bias[0], bias[1])
@@ -1024,17 +1065,35 @@ class ContractAwareEKF:
         bias[2] = min(max(bias[2], -self.BIAS_LIMIT_Z), self.BIAS_LIMIT_Z)
         self._bias_velocity = w
         self.command_bias = np.array(bias)
-        if not fresh:               # the speed it was learned at, and the low-speed anchor (B-1)
-            anchor = self.command_bias_anchor.tolist()
-            if self.velocity_observed[0] and self.velocity_observed[1] and observed_before[0] and observed_before[1]:
-                self._bias_speed[0] = math.hypot(v[0], v[1])
-                if self._bias_speed[0] < self.LOW_SPEED:
-                    anchor[0:2] = bias[0:2]
-            if self.velocity_observed[2] and observed_before[2]:
-                self._bias_speed[1] = abs(v[2])
-                if self._bias_speed[1] < self.LOW_SPEED:
-                    anchor[2] = bias[2]
-            self.command_bias_anchor = np.array(anchor)
+        if not learned:
+            return
+        anchor = self.command_bias_anchor.tolist()
+        if learned & 3 == 3:            # the speed it was learned at, and the anchor (B-1)
+            speed = math.hypot(v[0], v[1])
+            self._bias_speed[0] = speed
+            if speed < self.LOW_SPEED:
+                anchor[0], anchor[1] = bias[0], bias[1]
+            self._learned_time[0] += dt
+            if self._unlearned_sigma[0] > 0.0:
+                self._count_learning(0)
+        if learned & 4:                 # the vertical bias is its own anchor (round 2, NB-1)
+            self._bias_speed[1] = abs(v[2])
+            anchor[2] = bias[2]
+            self._learned_time[1] += dt
+            if self._unlearned_sigma[1] > 0.0:
+                self._count_learning(1)
+        self.command_bias_anchor = np.array(anchor)
+
+    def _count_learning(self, channel: int):
+        """The floor of a channel's held sigma after its learning time t: bound / 3 * e^(-t/T)
+        (1 + t/T) (round 2, NB-1; BIAS_LEARNED_TIME), 0 once learned: from about 1.4 T on,
+        |bias| / BIAS_HOLD_SIGMAS already covers the residual r b of a constant bias b, since the
+        learned (1 - r) b gives 3 sigma = 1.5 (1 - r) |b| >= r |b|."""
+        t = self._learned_time[channel]
+        x = t / self.COMMAND_BIAS_TIME
+        bound = self.BIAS_LIMIT_XY if channel == 0 else self.BIAS_LIMIT_Z
+        self._unlearned_sigma[channel] = (bound / 3.0 * math.exp(-x) * (1.0 + x)
+                                          if t < self.BIAS_LEARNED_TIME else 0.0)
 
     def _eph(self) -> float:
         """sqrt(P_xx + P_yy) of the published position (get_covariance), in m."""
@@ -1042,6 +1101,13 @@ class ContractAwareEKF:
         if self.glide_offset is not None:
             var += self.glide_offset[0] ** 2 + self.glide_offset[1] ** 2
         return float(np.sqrt(var))
+
+    def _epv(self) -> float:
+        """sqrt(P_zz) of the published position (get_covariance), in m."""
+        var = self._cov[2][0]
+        if self.glide_offset is not None:
+            var += float(self.glide_offset[2] ** 2)
+        return math.sqrt(var)
 
     def _published_position(self) -> np.ndarray:
         """The position get_state() publishes: the estimate, plus the glide offset while gliding."""
@@ -1094,15 +1160,17 @@ class ContractAwareEKF:
         horizontal / vertical position (RESET_OFFSET; in pass-through also PX4's own), and
         delta_xy (2,) / delta_z hold the jump of the published position at the last one. A
         controller that holds a setpoint shifts it by the delta when the counter changes.
+        Round 2 (review R-08B NB-1, H-4), for the flight phases: position_trusted is also False
+        once epv > POSITION_UNTRUSTED_EPV; bias_learned: the bias has been learned in flight for
+        BIAS_LEARNED_TIME in both channels, and bias_learned_time (2,) the seconds learned per
+        channel (horizontal, vertical). Until then dead reckoning cannot know a hover-thrust error
+        (the covariance says so). outage_time (3,): seconds without GPS velocity per axis.
         """
-        epv_var = self._cov[2][0]
-        if self.glide_offset is not None:
-            epv_var += self.glide_offset[2] ** 2
         return {
             'quality': self.estimation_quality,
             'position_trusted': self.position_trusted,
             'eph': self._eph(),
-            'epv': float(np.sqrt(epv_var)),
+            'epv': self._epv(),
             'gliding': self.glide_offset is not None,
             'glide_offset': np.zeros(3) if self.glide_offset is None else self.glide_offset.copy(),
             'fused': dict(self.last_fused),
@@ -1115,6 +1183,9 @@ class ContractAwareEKF:
             'delta_xy': self.reset_delta['xy'].copy(),
             'z_reset_counter': self.reset_counter['z'],
             'delta_z': self.reset_delta['z'],
+            'bias_learned': min(self._learned_time) >= self.BIAS_LEARNED_TIME,
+            'bias_learned_time': np.array(self._learned_time),
+            'outage_time': np.array(self._outage_time),
         }
 
 
