@@ -1051,7 +1051,11 @@ class ContractAwareEKF:
             self.recovering = True
         # A return after an outage: a GPS row offered again (fused, gated or reset) that was not
         # offered at all in the last update (absent, invalid, or the contract violated). Rows the
-        # gate rejected were offered: a glitch is not an outage (fix round, S-1)
+        # gate rejected were offered: a glitch is not an outage (fix round, S-1). So an outage whose
+        # first returning fixes are gated is taken for a glitch too (round 2, review R-08B NIT-4):
+        # the gate's reset after 10 rejects then glides instead of resetting, unless the filter's
+        # own sigma before it exceeded POSITION_UNTRUSTED_EPH (_reset_on_return), which it does
+        # after about 3 s without GPS. Such a short outage glides an offset of at most about 5 m.
         offered = set(used)
         for key in ('gps_position', 'gps_velocity'):
             offered.update(self.last_rejected.get(key, ()))
