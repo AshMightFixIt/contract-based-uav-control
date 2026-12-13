@@ -16,7 +16,7 @@ Total Energy (N·s)                      17.407            17.455          17.53
 Control Effort                           1.125             0.890           0.605 *           2.839 !
 CBF Interventions                            0                 0                 0                 0
 Max Tilt (rad)                           0.157           0.135 *             0.138           0.196 !
-Control Smoothness                       3.050             2.025           1.681 *          15.818 !
+Control Smoothness                       3.056             2.026           1.682 *          15.818 !
 Max Speed (m/s)                          0.859             0.857           0.688 *           0.959 !
 Max Drift (Combined)                         0                 0                 0                 0
 IMU-Only Time (%)                     14.212 !          14.212 !          14.212 !           4.089 *
