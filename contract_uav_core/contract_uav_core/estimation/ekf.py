@@ -44,6 +44,7 @@ What W4-08b changed (closed loop without GPS):
     vertical flight and held unscheduled; until a channel's bias has been learned,
     its held uncertainty is sized to the bias bound; the learning state is published.
   - SF-1: the held horizontal bias turns with the direction of travel.
+  - SF-2: set_landed() is an explicit ground input.
 """
 
 import math
@@ -158,9 +159,13 @@ class ContractAwareEKF:
     BIAS_LIMIT_XY = 3.0                   # m/s^2, norm
     BIAS_LIMIT_Z = 0.5 * GRAVITY          # m/s^2
     # Nor is it learned where the vehicle may be on the ground, whose reaction the command model
-    # does not know: within GROUND_CLEARANCE of z = 0 (NED, the take-off point; the CBF filter's
-    # "below 0.5 m" too), or while the command asks for less than half the hover's specific force
-    # (idle, landing, or not yet flying; a_z > g / 2).
+    # does not know. The flight phases say so through set_landed() (round 2, review R-08B SF-2: PX4's
+    # vehicle_land_detected). Until set_landed() is first called, a heuristic stands in for it:
+    # within GROUND_CLEARANCE of z = 0, or while the command asks for less than half the hover's
+    # specific force (idle, landing, or not yet flying; a_z > g / 2). The heuristic ASSUMES THAT THE
+    # NED ORIGIN IS THE GROUND (the take-off point; the CBF filter's "below 0.5 m" does too): taking
+    # off from a roof 3 m above the origin, with the core commanding climb thrust while disarmed,
+    # it learned the ground's reaction (+1.9 m/s^2) and the vehicle climbed 21-66 m after a GPS loss.
     GROUND_CLEARANCE = 0.5                # m
     # Round 2 (review R-08B NB-1). The vertical bias is mostly a hover-thrust error, which does not
     # depend on the speed: it is not scheduled by |v_z| (with the schedule, a take-off that climbs
@@ -332,6 +337,8 @@ class ContractAwareEKF:
         self._unlearned_sigma = [self.BIAS_LIMIT_XY / 3.0, self.BIAS_LIMIT_Z / 3.0]
         # the unit vector of the horizontal velocity the bias was last learned at (SF-1)
         self._bias_heading: Optional[Tuple[float, float]] = None
+        # the ground input, None until set_landed() is called (SF-2)
+        self._landed: Optional[bool] = None
         # T5: the published position is self.x[0:3] + glide_offset while it glides back
         # (None otherwise); whether the GPS is recovering; the GPS state rows (0-5) used in
         # the last update, and ever
@@ -395,6 +402,18 @@ class ContractAwareEKF:
         """
         self._command = None if accel_cmd is None else np.array(accel_cmd, dtype=float)
 
+    def set_landed(self, landed: bool):
+        """Whether the vehicle is on the ground (landed, or not yet flying), from the flight phases
+        (round 2, review R-08B SF-2; PX4's vehicle_land_detected.landed).
+
+        While landed the ground carries the vehicle, which the command model does not know: the
+        command is not used (predict keeps the velocity, as without one), so nothing is learned
+        into command_bias and the bias held after take-off holds no ground reaction. Once this has
+        been called, it alone decides; before, the heuristic of GROUND_CLEARANCE does (it assumes
+        that the NED origin is the ground). It holds until called again.
+        """
+        self._landed = bool(landed)
+
     def predict(self, dt: Optional[float] = None, *, accel_cmd: Optional[np.ndarray] = None):
         """
         Prediction step: propagate state forward using motion model
@@ -409,8 +428,9 @@ class ContractAwareEKF:
         variance grows by the mismatch noise (COMMAND_MISMATCH_PSD) instead of being held at
         the speed envelope. A measured component keeps the constant-velocity model, so with
         GPS nothing changes (the update of the step GPS velocity is lost adds the command
-        that step's predict left out). Without a command, or with a non-finite one, the
-        velocity is kept, as before. A command that is not 3 numbers raises ValueError.
+        that step's predict left out). Without a command, or with a non-finite one, or while
+        set_landed(True) holds (round 2), the velocity is kept, as before. A command that is not
+        3 numbers raises ValueError.
         """
         if dt is None:
             dt = self.dt
@@ -423,6 +443,8 @@ class ContractAwareEKF:
                 raise ValueError(f"accel_cmd has shape {command.shape}, expected (3,)")
             accel = command.tolist()
             if not (math.isfinite(accel[0]) and math.isfinite(accel[1]) and math.isfinite(accel[2])):
+                accel = None
+            elif self._landed:          # on the ground the ground carries it (set_landed, SF-2)
                 accel = None
         self.command_available = accel is not None
         self._step_accel = accel
@@ -1049,16 +1071,19 @@ class ContractAwareEKF:
         this update and the one before: otherwise w restarts from the filter's velocity and
         the bias is held, so neither an outage nor the correction at the return teaches it.
         The observer also starts from the filter's velocity at the first command, or after
-        a step without one. Not learned where the vehicle may be on the ground (z within
-        GROUND_CLEARANCE of 0, or a command below half the hover's specific force), and
-        clipped to BIAS_LIMIT_XY (horizontal norm) and BIAS_LIMIT_Z (fix round, S-2).
+        a step without one. Not learned where the vehicle may be on the ground (set_landed, or
+        without it z within GROUND_CLEARANCE of 0 or a command below half the hover's specific
+        force), and clipped to BIAS_LIMIT_XY (horizontal norm) and BIAS_LIMIT_Z (fix round, S-2).
         Round 2: the vertical axis is learned only while |v_z| < VERTICAL_LEARN_SPEED, and the
         learning time per channel is counted (BIAS_LEARNED_TIME; NB-1).
         Kept with the horizontal bias: the heading it was learned at (SF-1).
         """
         dt, T = self.last_dt, self.COMMAND_BIAS_TIME
-        grounded = (self.x[2] > -self.GROUND_CLEARANCE
-                    or self._step_accel[2] > 0.5 * GRAVITY)
+        if self._landed is None:    # the heuristic: the NED origin is the ground (GROUND_CLEARANCE)
+            grounded = (self.x[2] > -self.GROUND_CLEARANCE
+                        or self._step_accel[2] > 0.5 * GRAVITY)
+        else:
+            grounded = self._landed
         fresh = self._bias_velocity is None or grounded
         v = self.x[3:6].tolist()
         w = v if fresh else list(self._bias_velocity)

@@ -50,13 +50,16 @@ class Run:
     far waypoint from t = 95 s, reaches this speed, plus `delay` s (steady cruise). drag: the
     plant's drag coefficient (kg/m). gust: a wind the estimator cannot see, from 1 s into the
     outage. glitch: instead of an outage, the GPS stays valid but its x is off by this many metres.
-    takeoff: start on the ground at z = 0 with the core running and the plant disarmed (thrust 0)
-    for 10 s, and lose GPS 2 s after arming (review R-08b S-2).
+    takeoff: start on the ground at z = ground_z with the core running and the plant disarmed
+    (thrust 0) for 10 s, and lose GPS 2 s after arming (review R-08b S-2).
     W4-08b round 2: plant_hover is the plant's hover thrust and core_hover the tiers' (None: their
-    default 0.5), a hover-thrust error when they differ (NB-1)."""
+    default 0.5), a hover-thrust error when they differ (NB-1).
+    ground_z: the ground's z, and the setpoint's offset from START; landed_input: feed the
+    estimator's set_landed() with the disarmed phase (SF-2)."""
 
     def __init__(self, outage, *, speed=None, delay=0.0, drag=0.05, gust=None, glitch=None,
-                 takeoff=False, after=20.0, seed=1, plant_hover=0.5, core_hover=None):
+                 takeoff=False, after=20.0, seed=1, plant_hover=0.5, core_hover=None,
+                 ground_z=0.0, landed_input=False):
         from contract_uav_core.core import AdaptiveDroneController
         from contract_uav_core.interfaces import AttitudeThrustCommand
         from contract_uav_core.sim.quadrotor import QuadrotorParams, QuadrotorPlant
@@ -66,12 +69,14 @@ class Run:
             if core_hover is not None:
                 for tier in ctrl.controller_switcher.controllers.values():
                     tier.hover_thrust = float(core_hover)
-            assert ctrl.pre_flight_check(GOOD, {'target_position': START, 'waypoints': [START]})[0]
+            target = START + np.array([0.0, 0.0, ground_z])
+            assert ctrl.pre_flight_check(GOOD, {'target_position': target, 'waypoints': [target]})[0]
             assert ctrl.start_mission()
-            ctrl.command_hover(START)
+            ctrl.command_hover(target)
             plant = QuadrotorPlant(QuadrotorParams(mass=2.0, hover_thrust=plant_hover, max_thrust=1.0,
                                                    attitude_time_constant=0.1, drag_coefficient=drag),
-                                   position=(0.0, 0.0, 0.0) if takeoff else START)
+                                   position=(0.0, 0.0, ground_z) if takeoff else START, ground_z=ground_z)
+            self.ground_z = ground_z
             rng = np.random.default_rng(seed)
             s = plant.state
             t_start = 0.0 if takeoff else T_START
@@ -106,6 +111,8 @@ class Run:
                                'valid': True, 'calibrated': True, 'temperature': 25.0},
                        'battery': {'voltage': 12.4}, 'motors': {'temperature': 30.0},
                        'wind': {'speed': float(np.linalg.norm(wind[:2])), 'direction': 0.0}}
+                if landed_input:
+                    ctrl.ekf.set_landed(takeoff and t < 10.0)
                 control, tel = ctrl.control_step(raw)
                 status = ctrl.ekf.get_status()
                 sigma = np.sqrt(np.diag(ctrl.ekf.get_covariance())[0:6])
@@ -427,5 +434,21 @@ def test_g1_6_takeoff_with_a_hover_thrust_error_is_honest_and_flagged(plant, cor
     ground = np.flatnonzero(run.true_pos[lost, 2] >= -0.02)
     assert len(ground) == 0 or lost[ground[0]] > flagged
     assert run.status[flagged]['outage_time'][2] > 1.0
+    run.assert_honest()
+
+
+def test_g1_6_takeoff_from_a_roof_with_the_ground_input():
+    """G1.6 (round 2, SF-2): the take-off from a ground 3 m above the NED origin (a roof, or a second
+    flight after a baro drift), the disarmed phase fed to set_landed(). Nothing is learned on the
+    ground: the bias at arming is [0, 0, 0]. Without the input the heuristic, which takes z = 0 for
+    the ground, learned the ground's reaction (+2.15 m/s^2 at 1df25b4) while the disarmed core
+    commanded climb thrust, and after the GPS loss the vehicle climbed 71 m. With it the flight is as
+    from z = 0: vertical deviation below 3.5 m (measured 2.0 m), airborne, within 3 sigma."""
+    run = Run(8.0, takeoff=True, ground_z=-3.0, landed_input=True)
+    armed = int(np.searchsorted(run.t, 10.0 - 1e-9)) - 1
+    assert np.array_equal(run.status[armed]['command_bias'], np.zeros(3))
+    dev = run.deviation()[run.lost]
+    assert np.max(np.abs(dev[:, 2])) < 3.5
+    assert np.min(run.true_pos[run.lost, 2]) < -4.0
     run.assert_honest()
 

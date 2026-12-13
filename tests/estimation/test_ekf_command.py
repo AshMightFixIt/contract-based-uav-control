@@ -646,3 +646,48 @@ def test_on_the_way_back_the_held_drag_pushes_against_the_motion():
     assert run(True) < 1.0
     assert run(False) > 5.0
 
+
+# --- the ground input (round 2, review R-08B SF-2) --------------------------------------------------
+
+def test_set_landed_learns_nothing_on_the_ground_wherever_it_is():
+    """On a roof 3 m above the NED origin, with the disarmed core commanding climb thrust: the
+    heuristic (z within GROUND_CLEARANCE of 0, or less than half the hover thrust) takes it for
+    flight and learns the ground's reaction; set_landed(True) learns nothing, and the predict does
+    not use the command (the ground carries the vehicle)."""
+    def run(landed_input):
+        truth = Truth(bias=(0.3, 0.0, 3.0))
+        truth.pos = np.array([0.0, 0.0, -3.0])
+        if landed_input:
+            truth.ekf.set_landed(True)
+        command = np.array([-0.3, 0.0, -3.0])        # climb thrust; the ground holds the truth
+        for _ in range(250):
+            truth.step(command)
+        return truth.ekf
+    assert np.linalg.norm(run(False).command_bias) > 2.0
+    ekf = run(True)
+    assert np.array_equal(ekf.command_bias, np.zeros(3)) and not ekf.command_available
+
+
+def test_set_landed_false_overrides_the_heuristic():
+    """Once fed, the ground input alone decides: flying at 0.3 m (within GROUND_CLEARANCE of the
+    origin, where the heuristic would not learn) the bias is learned."""
+    truth = Truth(bias=(0.3, 0.0, 0.5))
+    truth.pos = np.array([0.0, 0.0, -0.3])
+    truth.ekf.set_landed(False)
+    for _ in range(250):
+        truth.step(np.array([-0.3, 0.0, -0.5]))
+    assert truth.ekf.command_bias == pytest.approx([0.3, 0.0, 0.5], abs=0.03)
+
+
+def test_while_landed_without_gps_the_estimate_does_not_sink_through_the_ground():
+    """Landed and disarmed (thrust 0: the command says fall at g), without GPS: the velocity is kept
+    at rest instead of following the command."""
+    truth = Truth()
+    truth.pos = np.array([0.0, 0.0, -3.0])
+    truth.ekf.set_landed(True)
+    for _ in range(100):
+        truth.step(np.array([0.0, 0.0, G]), accel=np.zeros(3))
+    for _ in range(250):
+        truth.step(np.array([0.0, 0.0, G]), gps=False, accel=np.zeros(3))
+    assert np.linalg.norm(truth.error()) < 0.1
+
