@@ -124,8 +124,10 @@ def test_g1_6_twenty_second_outage_bounded_honest_and_untrusted():
     """G1.6: a 20 s GPS outage at constant velocity: the position error stays bounded, the
     3-sigma bound covers the true error, and the untrusted flag is set (before: sqrt(P_xx)
     115.5 m, no flag). The covariance covers any manoeuvre within the speed envelope: see
-    tests/estimation/test_ekf_outage.py for braking and accelerating truths."""
-    truth = Truth(vel=(1.0, 0.5, 0.0))
+    tests/estimation/test_ekf_outage.py for braking and accelerating truths. In still air, as W4-08
+    assumed (gust limit 0): without a wind measurement the envelope otherwise also allows an unseen
+    gust of up to 6 m/s (round 3, review R-08B R2-SF-1), and sqrt(P_xx) reaches 67 m."""
+    truth = Truth(vel=(1.0, 0.5, 0.0), gust_limit=0.0)
     truth.fly(10.0)
     assert truth.ekf.position_trusted
     for _ in range(int(20.0 / DT)):

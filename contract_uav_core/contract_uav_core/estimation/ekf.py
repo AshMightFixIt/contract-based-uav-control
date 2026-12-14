@@ -47,6 +47,9 @@ What W4-08b changed (closed loop without GPS):
   - SF-2: set_landed() is an explicit ground input.
   - SF-3: set_wind() widens the speed envelope by the measured wind and its change.
   - H-3: set_hover_thrust() shifts the vertical bias when the hover thrust changes.
+- Round 3 (review R-08B, round 2 re-check):
+  - R2-SF-1: without a wind measurement a wind change is unseen: the envelope allows one up to
+    the gust limit (UNSEEN_GUST_LIMIT, 6 m/s; gust_limit, set_gust_limit()).
 """
 
 import math
@@ -229,6 +232,22 @@ class ContractAwareEKF:
     # (_speed_limit), and each horizontal velocity variance is at least (|wind - wind learned| / 3)^2,
     # the change since the bias was last learned (as W4-08's envelope, for the wind). A 6 m/s gust in
     # hover was 1.05 x 3 sigma in velocity, and position_trusted dropped only at a 6.2 m true error.
+    # Round 3 (review R-08B R2-SF-1): without a wind measurement (set_wind(None): the ROS node feeds
+    # none, and PX4's wind estimate cannot follow a new gust without GPS or an airspeed sensor) the
+    # change is unseen, so it is taken as up to the gust limit: the envelope widens by the limit, and
+    # each horizontal velocity variance is at least (limit / 3)^2 from the loss on, as if the change
+    # came at once. That bounds the velocity error by the limit and the position error by the limit
+    # times the outage time, where the gust may come at any moment. Unseen, a 6 m/s gust in hover was
+    # 1.05 x 3 sigma in velocity and flagged at 6.18 m (5 m/s across a 10.4 m/s cruise: 1.14 / 1.22).
+    # Now 0.26 / 0.46 and flagged at 1.70 s, 0.22 m (in the cruise 0.41 / 0.49). The cost: without a
+    # wind sensor any outage is flagged untrusted after about 1.7 s (eph = sqrt(2) limit / 3 t reaches
+    # 5 m), the same 8 s hover outage at 5.46 s with a sensor in a steady wind (a 3 m/s limit: 3.16 s).
+    # UNSEEN_GUST_LIMIT, the default: 6 m/s, the largest unseen change the G1.6 cases fly, above the
+    # largest step of the benchmarks' and the GPS-climb probe's wind profiles (4.9 m/s); the
+    # contracts' wind_speed <= 15 m/s bounds the wind itself, not its change within one outage. Set
+    # it from the airframe and site (constructor keyword gust_limit, or set_gust_limit); 0 restores
+    # W4-08's envelope, which assumed still air. Nothing changes while a wind measurement is present.
+    UNSEEN_GUST_LIMIT = 6.0       # m/s
 
     # mode='passthrough' (T7, decision D7): the accuracy keys in sensors['gps'] (PX4
     # vehicle_local_position: 1-sigma, eph and evh horizontal as sqrt(var_N + var_E), epv and evv
@@ -260,13 +279,18 @@ class ContractAwareEKF:
     # vehicle_local_position; interfaces.py) is a reset of that channel too, at any size.
     PX4_RESET_COUNTERS = {'xy': 'xy_reset_counter', 'z': 'z_reset_counter'}
 
-    def __init__(self, contract_monitor: HierarchicalContractMonitor, *, mode: str = 'fusion'):
+    def __init__(self, contract_monitor: HierarchicalContractMonitor, *, mode: str = 'fusion',
+                 gust_limit: float = UNSEEN_GUST_LIMIT):
         """mode: 'fusion' (default) fuses GPS and IMU measurements; 'passthrough' (T7) takes
-        PX4's own position and velocity estimate as the state (see update())."""
+        PX4's own position and velocity estimate as the state (see update()).
+        gust_limit: the largest wind change, m/s, assumed without a wind measurement
+        (set_gust_limit; default UNSEEN_GUST_LIMIT, 6 m/s)."""
         if mode not in self.MODES:
             raise ValueError(f"mode must be one of {self.MODES}, not {mode!r}")
         self.mode = mode
         self.contract_monitor = contract_monitor
+        self.gust_limit = self.UNSEEN_GUST_LIMIT
+        self.set_gust_limit(gust_limit)
 
         # State dimension
         self.n = 12
@@ -435,7 +459,9 @@ class ContractAwareEKF:
         Without GPS velocity the horizontal speed envelope widens by the speed, and a change of the
         wind since the bias was learned raises the velocity variance (the comment at
         POSITION_UNTRUSTED_EPV).
-        A missing, negative or non-finite speed counts as no measurement. It changes no estimate."""
+        A missing, negative or non-finite speed counts as no measurement. It changes no estimate.
+        Without a measurement (None, as the ROS node feeds today, or before the first call) a wind
+        change is unseen and taken as up to gust_limit (round 3, review R-08B R2-SF-1; set_gust_limit)."""
         try:
             speed = float(wind['speed'])
             direction = float(wind.get('direction', 0.0) or 0.0)
@@ -446,6 +472,18 @@ class ContractAwareEKF:
             self._wind = (speed, direction)
         else:
             self._wind = None
+
+    def set_gust_limit(self, gust_limit: float):
+        """The largest change of the horizontal wind, m/s, that may come unseen during a GPS outage
+        when there is no wind measurement (round 3, review R-08B R2-SF-1; UNSEEN_GUST_LIMIT, 6 m/s, by
+        default). Without GPS velocity and without a measured wind, the horizontal speed envelope then
+        widens by it and each horizontal velocity variance is at least (gust_limit / 3)^2. Set it from
+        the airframe and site; 0 assumes still air (W4-08's envelope). With a wind measurement it is
+        not used. A negative or non-finite value raises ValueError."""
+        limit = float(gust_limit)
+        if not (math.isfinite(limit) and limit >= 0.0):
+            raise ValueError(f"gust_limit must be a finite speed >= 0 m/s, not {gust_limit!r}")
+        self.gust_limit = limit
 
     def set_hover_thrust(self, hover_thrust: float):
         """The hover thrust the commands are normalised with (round 2, review R-08B H-3); the core
@@ -594,16 +632,20 @@ class ContractAwareEKF:
     def _speed_limit(self, i: int) -> float:
         """The speed envelope of axis i: NO_GPS_SPEED_LIMIT, or the largest speed flown on it with
         GPS velocity if larger (fix round, B-1); horizontally plus the measured wind speed (round 2,
-        SF-3: the vehicle may drift with the air)."""
+        SF-3: the vehicle may drift with the air), or without a measurement the gust limit (round 3,
+        R2-SF-1)."""
         limit = max(self.NO_GPS_SPEED_LIMIT[i], self._speed_seen[i])
-        if i < 2 and self._wind is not None:
-            limit += self._wind[0]
+        if i < 2:
+            limit += self.gust_limit if self._wind is None else self._wind[0]
         return limit
 
     def _wind_change(self) -> float:
         """|wind - wind learned|, m/s: the change of the measured wind vector since the horizontal
-        bias was last learned (round 2, SF-3), or 0 without both measurements."""
-        if self._wind is None or self._wind_learned is None:
+        bias was last learned (round 2, SF-3), 0 if the bias was learned without a measurement; and
+        without a measurement now, the gust limit: an unseen change (round 3, R2-SF-1)."""
+        if self._wind is None:
+            return self.gust_limit
+        if self._wind_learned is None:
             return 0.0
         (s1, d1), (s0, d0) = self._wind, self._wind_learned
         return math.sqrt(max(s1 * s1 + s0 * s0 - 2.0 * s1 * s0 * math.cos(d1 - d0), 0.0))

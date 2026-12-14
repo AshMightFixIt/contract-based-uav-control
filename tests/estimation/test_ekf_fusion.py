@@ -18,12 +18,12 @@ DT = 0.02
 TRUTH = np.array([10.0, -4.0, -5.0])
 
 
-def make_ekf():
+def make_ekf(**kw):
     from contract_uav_core.contracts.monitor import HierarchicalContractMonitor
     from contract_uav_core.estimation.ekf import ContractAwareEKF
     monitor = HierarchicalContractMonitor()
     monitor.define_contracts()
-    return ContractAwareEKF(monitor)
+    return ContractAwareEKF(monitor, **kw)
 
 
 def good_sensors(**gps_extra):
@@ -36,9 +36,9 @@ def measurements(pos=TRUTH, vel=np.zeros(3), att=np.zeros(3), rates=np.zeros(3))
             'imu_attitude': np.array(att, dtype=float), 'imu_rates': np.array(rates, dtype=float)}
 
 
-def converged(seconds=5.0):
+def converged(seconds=5.0, **kw):
     """An estimator that has fused exact measurements of TRUTH (hovering) for `seconds`."""
-    ekf = make_ekf()
+    ekf = make_ekf(**kw)
     for k in range(int(seconds / DT)):
         ekf.predict(DT)
         ekf.update(measurements(), good_sensors(), k * DT)
@@ -156,8 +156,10 @@ def reference_update(x, P, z, rows, R):
                          ids=['full', 'imu-only'])
 def test_update_is_the_old_update_when_everything_is_valid(satellites, rows):
     """With every measurement valid and inside the gate, the numbers are the old 12x12 update's,
-    to rounding (the filter now works per pair, with scalar updates)."""
-    ekf = converged(1.0)
+    to rounding (the filter now works per pair, with scalar updates). Without GPS the reference
+    applies W4-08's speed envelope, which assumed still air: gust limit 0 (round 3, review R-08B
+    R2-SF-1: without a wind measurement the envelope otherwise widens by an unseen gust)."""
+    ekf = converged(1.0, gust_limit=0.0)
     rng = np.random.default_rng(0)
     sensors = good_sensors()
     sensors['gps']['satellites'] = satellites

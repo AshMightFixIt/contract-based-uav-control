@@ -19,6 +19,10 @@ G = 9.81
 GPS = {'satellites': 12, 'hdop': 0.8, 'valid': True}
 NO_GPS = {'satellites': 0, 'hdop': 99.9, 'valid': False}
 IMU = {'calibrated': True, 'temperature': 25.0, 'valid': True}
+# W4-08's speed envelope assumed still air. Without a wind measurement (these tests feed none) the
+# estimator now allows an unseen gust up to its gust limit (round 3, review R-08B R2-SF-1); the tests
+# of the envelope itself say still air: a gust limit of 0, which restores that envelope exactly.
+STILL_AIR = 0.0
 
 
 def make_ekf(**kw):
@@ -32,8 +36,8 @@ def make_ekf(**kw):
 class Truth:
     """A point mass whose acceleration is the command plus a hidden bias, with measurements."""
 
-    def __init__(self, bias=(0.0, 0.0, 0.0), velocity=(0.0, 0.0, 0.0), seed=0):
-        self.ekf = make_ekf()
+    def __init__(self, bias=(0.0, 0.0, 0.0), velocity=(0.0, 0.0, 0.0), seed=0, **kw):
+        self.ekf = make_ekf(**kw)
         self.pos = np.array([0.0, 0.0, -5.0])
         self.vel = np.array(velocity, dtype=float)
         self.bias = np.array(bias, dtype=float)
@@ -196,7 +200,7 @@ def test_a_non_finite_command_is_ignored_and_a_wrong_shape_raises():
 def test_commanded_velocity_variance_grows_by_the_mismatch_noise_capped_by_the_envelope():
     """With a command the velocity variance is not raised to the speed envelope at the loss: it
     grows by COMMAND_MISMATCH_PSD per second, and the envelope caps it, keeping the correlation."""
-    truth = Truth()
+    truth = Truth(gust_limit=STILL_AIR)
     for _ in range(250):
         truth.step(np.zeros(3))
     ekf = truth.ekf
@@ -220,7 +224,7 @@ def test_commanded_velocity_variance_grows_by_the_mismatch_noise_capped_by_the_e
 
 def test_without_a_command_the_w4_08_envelope_is_kept():
     """No command: the velocity is kept, its variance raised to the envelope at once (W4-08 S-1)."""
-    truth = Truth(velocity=(1.0, -0.5, 0.2))
+    truth = Truth(velocity=(1.0, -0.5, 0.2), gust_limit=STILL_AIR)
     for _ in range(250):
         truth.step(None, accel=np.zeros(3))
     ekf = truth.ekf
@@ -398,11 +402,11 @@ def test_bias_is_not_learned_with_less_than_half_the_hover_thrust():
 
 # --- the held bias as the speed changes (fix round, review R-08b B-1) ----------------------------
 
-def drag_truth(wind=(1.0, 0.0), k=0.025, cruise=8.0):
+def drag_truth(wind=(1.0, 0.0), k=0.025, cruise=8.0, **kw):
     """A truth with quadratic drag k |v - w| (v - w) horizontally (as sim/quadrotor.py) and a hover-
     thrust error of 0.4 m/s^2 vertically, under a controller that balances it: 5 s hover, then
     a 2 m/s^2 acceleration to `cruise` m/s along x and 6 s of cruise, with GPS. Returns (truth,
-    drag function)."""
+    drag function). kw: make_ekf's."""
     w = np.array([wind[0], wind[1], 0.0])
 
     def accel_extra(v):
@@ -410,7 +414,7 @@ def drag_truth(wind=(1.0, 0.0), k=0.025, cruise=8.0):
         rel[2] = 0.0
         return -k * np.linalg.norm(rel) * rel + np.array([0.0, 0.0, 0.4])
 
-    truth = Truth()
+    truth = Truth(**kw)
     for _ in range(250):
         command = -accel_extra(truth.vel)
         truth.step(command, accel=command + accel_extra(truth.vel))
@@ -459,7 +463,7 @@ def test_held_bias_variance_grows_with_the_bias_and_the_envelope_widens_to_the_s
     """The held bias may be wrong by up to its own size: the velocity variance also grows by
     (max(|bias|, |anchor|) / 3)^2 (2 tau dt + dt^2) per step, not capped by the envelope below that
     term; and the envelope's limit is at least the largest speed flown with GPS."""
-    truth, extra = drag_truth()
+    truth, extra = drag_truth(gust_limit=STILL_AIR)
     ekf = truth.ekf
     assert ekf._speed_limit(0) == pytest.approx(8.0, abs=0.05)       # flown at 8 m/s
     assert ekf._speed_limit(1) == ekf.NO_GPS_SPEED_LIMIT[1]
@@ -496,7 +500,7 @@ def test_covariance_covers_a_held_bias_that_vanishes():
     (a learned 1 m/s^2 of drag that vanishes) drives the velocity error to 8 m/s in 8 s, beyond the
     3 m/s envelope, and the 3 sigma bound still covers it (review R-08b: the wind 6 -> 0 case was
     1.5 x 3 sigma in velocity)."""
-    truth = Truth(bias=(1.0, 0.0, 0.0))
+    truth = Truth(bias=(1.0, 0.0, 0.0), gust_limit=STILL_AIR)
     command = np.array([-1.0, 0.0, 0.0])
     for _ in range(500):
         truth.step(command)
@@ -786,3 +790,66 @@ def test_the_core_passes_the_wind_and_the_hover_thrust():
     ctrl.control_step(raw)
     assert ctrl.ekf._wind is None and ctrl.ekf._hover_thrust == 0.6
     assert ctrl.ekf.command_bias[2] == pytest.approx(1.0 + (G + 1.0) * (0.5 / 0.6 - 1.0), abs=0.05)
+
+
+# --- without a wind measurement: an unseen gust (round 3, review R-08B R2-SF-1) ---------------------
+
+def test_the_gust_limit_is_a_keyword_and_a_setter():
+    """UNSEEN_GUST_LIMIT (6 m/s) by default; the constructor's keyword gust_limit and set_gust_limit()
+    set it (W4-06: from the airframe); a negative or non-finite value raises and changes nothing."""
+    ekf = make_ekf()
+    assert ekf.gust_limit == ekf.UNSEEN_GUST_LIMIT == 6.0
+    assert make_ekf(gust_limit=2.5).gust_limit == 2.5
+    ekf.set_gust_limit(0.0)
+    assert ekf.gust_limit == 0.0
+    for bad in (-1.0, float('nan'), float('inf')):
+        with pytest.raises(ValueError, match="gust_limit"):
+            ekf.set_gust_limit(bad)
+        with pytest.raises(ValueError, match="gust_limit"):
+            make_ekf(gust_limit=bad)
+    assert ekf.gust_limit == 0.0
+
+
+def test_without_a_wind_measurement_an_unseen_gust_up_to_the_limit_is_allowed():
+    """No wind measurement (set_wind(None), what the core passes when the ROS node feeds no 'wind'):
+    without GPS velocity each horizontal velocity variance is at least (gust_limit / 3)^2 from the
+    first step of the outage, and the horizontal speed envelope widens by the limit, so the position
+    is flagged untrusted within 2 s; the vertical is not touched. Nothing changes with GPS, and the
+    estimate itself never moves: the same flight with the limit at 0 has the same state. A measured
+    wind, even a calm one, replaces the limit (round 2's floor: the measured change, here none)."""
+    flights = {}
+    for name, limit, wind in (('unseen', 6.0, None), ('still air', 0.0, None),
+                              ('calm, measured', 6.0, {'speed': 0.0, 'direction': 0.0})):
+        truth = Truth(gust_limit=limit)
+        for _ in range(250):
+            truth.ekf.set_wind(wind)
+            truth.step(np.zeros(3))
+        flights[name] = truth
+    unseen, still, calm = (flights[n].ekf for n in ('unseen', 'still air', 'calm, measured'))
+    assert np.array_equal(unseen.P, still.P) and np.array_equal(unseen.x, still.x)    # with GPS
+    assert unseen._speed_limit(0) == pytest.approx(3.0 + 6.0) and unseen._speed_limit(2) == 2.0
+    assert still._speed_limit(1) == calm._speed_limit(1) == pytest.approx(3.0)
+    for k in range(100):                              # 2 s without GPS
+        for name, truth in flights.items():
+            truth.ekf.set_wind(None if name != 'calm, measured' else {'speed': 0.0, 'direction': 0.0})
+            truth.step(np.zeros(3), gps=False)
+        assert np.all(np.diag(unseen.P)[3:5] >= (6.0 / 3.0) ** 2 - 1e-12), k
+        assert unseen.P[5, 5] == still.P[5, 5] and np.array_equal(unseen.x, still.x), k
+    assert np.all(np.diag(still.P)[3:5] < 0.5) and np.all(np.diag(calm.P)[3:5] < 0.5)
+    assert not unseen.position_trusted and unseen.get_status()['eph'] > 5.0
+    assert still.position_trusted and calm.position_trusted
+
+
+def test_without_a_command_the_envelope_widens_by_the_gust_limit():
+    """No command and no wind measurement: the velocity variance is held at W4-08's envelope widened
+    horizontally by the gust limit, ((|v_i| + limit_i + gust_limit) / 3)^2; vertically as before."""
+    truth = Truth(velocity=(1.0, -0.5, 0.2))
+    for _ in range(250):
+        truth.step(None, accel=np.zeros(3))
+    ekf = truth.ekf
+    for _ in range(3):
+        truth.step(None, gps=False, accel=np.zeros(3))
+    v = ekf.x[3:6]
+    gust = [ekf.UNSEEN_GUST_LIMIT, ekf.UNSEEN_GUST_LIMIT, 0.0]
+    expected = [((abs(v[i]) + ekf.NO_GPS_SPEED_LIMIT[i] + gust[i]) / 3.0) ** 2 for i in range(3)]
+    assert np.diag(ekf.P)[3:6] == pytest.approx(expected)

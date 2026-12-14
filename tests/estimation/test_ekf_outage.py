@@ -24,6 +24,10 @@ START = np.array([0.0, 0.0, -5.0])
 GPS = {'satellites': 12, 'hdop': 0.8, 'valid': True}
 NO_GPS = {'satellites': 0, 'hdop': 99.9, 'valid': False}
 IMU = {'calibrated': True, 'temperature': 25.0, 'valid': True}
+# W4-08's speed envelope assumed still air. Without a wind measurement (these tests feed none) the
+# estimator now allows an unseen gust up to its gust limit (round 3, review R-08B R2-SF-1); the tests
+# of the envelope itself say still air: a gust limit of 0, which restores that envelope exactly.
+STILL_AIR = 0.0
 
 
 def make_ekf(**kw):
@@ -37,8 +41,8 @@ def make_ekf(**kw):
 class Flight:
     """Truth moving at a constant velocity (or any velocity set on it), with measurements."""
 
-    def __init__(self, velocity, seed=0, dt=DT):
-        self.ekf = make_ekf()
+    def __init__(self, velocity, seed=0, dt=DT, **kw):
+        self.ekf = make_ekf(**kw)
         self.pos = START.copy()
         self.vel = np.array(velocity, dtype=float)
         self.t = 0.0
@@ -101,7 +105,7 @@ def test_ten_second_outage_keeps_the_velocity(speed):
 def test_velocity_variance_is_the_speed_envelope():
     """S-1: from the first update without GPS velocity, each velocity variance is
     ((|v_i| + limit_i) / 3)^2, and it stays there for the whole outage."""
-    flight = Flight([1.0, -0.5, 0.0])
+    flight = Flight([1.0, -0.5, 0.0], gust_limit=STILL_AIR)
     flight.fly(10.0)
     ekf = flight.ekf
     flight.step(gps=False)
@@ -115,7 +119,7 @@ def test_velocity_variance_is_the_speed_envelope():
 
 
 def test_twenty_second_outage_is_bounded_honest_and_untrusted():
-    flight = Flight([1.0, 0.5, 0.0])
+    flight = Flight([1.0, 0.5, 0.0], gust_limit=STILL_AIR)
     flight.fly(10.0)
     assert flight.ekf.position_trusted
     sigma0 = np.sqrt(flight.ekf.get_covariance()[0, 0])
@@ -164,7 +168,7 @@ def test_untrusted_flag_follows_epv_too():
 
 
 def test_dead_reckoning_adds_the_extra_process_noise():
-    flight = Flight([0.0, 0.0, 0.0])
+    flight = Flight([0.0, 0.0, 0.0], gust_limit=STILL_AIR)
     flight.fly(2.0)
     ekf = flight.ekf
     ekf.predict(DT)
@@ -314,7 +318,7 @@ def test_gated_gps_return_does_not_move_the_published_position_unglided():
     kept velocity 0.5 m/s off, for a 100 m return). W4-08b (T2): at the 10th step the gate
     takes the position, and 200 m is beyond RESET_OFFSET, so it is reset with a reset event
     (before: glided for 100 s); after it, no more jumps."""
-    flight = Flight([0.0, 0.0, 0.0])
+    flight = Flight([0.0, 0.0, 0.0], gust_limit=STILL_AIR)
     flight.fly(10.0)
     ekf = flight.ekf
     ekf.x[3] += 0.5                              # the kept velocity is 0.5 m/s off
@@ -428,7 +432,7 @@ def test_recovery_lasts_until_the_position_is_fused():
     """S-2: while the returning GPS position is still gated, recovery goes on even if the
     published position has caught up in between: a velocity fix that then moves the estimate
     (through the position-velocity correlation of the outage) is glided too."""
-    ekf = make_ekf()
+    ekf = make_ekf(gust_limit=STILL_AIR)
     pos, t = START.copy(), 0.0
 
     def step(gps, velocity=np.zeros(3)):

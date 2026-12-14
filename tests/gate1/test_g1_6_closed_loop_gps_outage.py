@@ -59,17 +59,22 @@ class Run:
     estimator's set_landed() with the disarmed phase (SF-2).
     wind: a constant wind instead of the probe's; wind_sensor=False leaves 'wind' out of the
     sensors (SF-3).
-    retune: (t, hover): the tiers' hover thrust is set to `hover` at time t, a tuning in flight (H-3)."""
+    retune: (t, hover): the tiers' hover thrust is set to `hover` at time t, a tuning in flight (H-3).
+    W4-08b round 3: gust_limit: the estimator's set_gust_limit() (None: its default, 6 m/s), the wind
+    change it allows without a wind measurement (R2-SF-1)."""
 
     def __init__(self, outage, *, speed=None, delay=0.0, drag=0.05, gust=None, glitch=None,
                  takeoff=False, after=20.0, seed=1, plant_hover=0.5, core_hover=None,
-                 ground_z=0.0, landed_input=False, wind=None, wind_sensor=True, retune=None):
+                 ground_z=0.0, landed_input=False, wind=None, wind_sensor=True, retune=None,
+                 gust_limit=None):
         from contract_uav_core.core import AdaptiveDroneController
         from contract_uav_core.interfaces import AttitudeThrustCommand
         from contract_uav_core.sim.quadrotor import QuadrotorParams, QuadrotorPlant
         logging.disable(logging.WARNING)
         try:
             ctrl = AdaptiveDroneController(dt=DT)
+            if gust_limit is not None:
+                ctrl.ekf.set_gust_limit(gust_limit)
             if core_hover is not None:
                 for tier in ctrl.controller_switcher.controllers.values():
                     tier.hover_thrust = float(core_hover)
@@ -487,8 +492,10 @@ def test_g1_6_a_learned_wind_that_stops_unseen_stays_within_3_sigma():
     into the wind that is gone and the vehicle drifts 20.5 m; the held bias's own variance
     (|bias| / BIAS_HOLD_SIGMAS per second) covers it: 0.50 / 0.46 of 3 sigma. With that variance
     9 x smaller (BIAS_HOLD_SIGMAS 6) it was 1.03 / 1.34: review R-08B found no closed-loop case
-    that noticed."""
-    run = Run(8.0, wind=(6.0, 0.0, 0.0), gust=(0.0, 0.0, 0.0), wind_sensor=False)
+    that noticed. Round 3: with no wind sensor the estimator now also allows an unseen gust up to its
+    gust limit (6 m/s: 0.33 / 0.45 here), which would cover this on its own; with the limit at 0 the
+    held bias's variance alone must cover it, as it did at 883c9cd (the numbers above)."""
+    run = Run(8.0, wind=(6.0, 0.0, 0.0), gust=(0.0, 0.0, 0.0), wind_sensor=False, gust_limit=0.0)
     assert run.status[np.flatnonzero(run.lost)[0]]['command_bias'][0] > 0.8
     assert run.displacement_from_loss() > 15.0
     run.assert_honest()
@@ -506,4 +513,30 @@ def test_g1_6_a_hover_thrust_retuned_in_flight_is_not_relearned():
     assert abs(run.status[lost[0]]['command_bias'][2]) < 0.3
     assert np.max(np.abs(run.true_pos[lost, 2] - run.true_pos[lost[0], 2])) < 1.5
     assert np.max(np.abs(run.true_vel[lost, 2])) < 1.0
+    run.assert_honest()
+
+
+# --- round 3 (review R-08B round 2 re-check) -------------------------------------------------------
+
+@pytest.mark.parametrize("label, args, kw, base, before", [
+    ("6 m/s in hover", (8.0,), dict(gust=(6.0, 0.0, 0.0)), (0.52, 0.98, 3.28, 1.89), (0.79, 1.05, 5.46, 6.18)),
+    ("5 m/s across a 10.4 m/s cruise", (20.0,), dict(speed=3.0, delay=6.0, gust=(0.0, 5.0, 0.0)),
+     (1.19, 1.49, 1.12, 1.94), (1.14, 1.22, 3.62, 3.30))])
+def test_g1_6_an_unseen_gust_without_a_wind_sensor_stays_within_3_sigma(label, args, kw, base, before):
+    """G1.6 (round 3, review R-08B R2-SF-1): the gusts of the reset and cross-gust tests, 1 s into the
+    outage, with no wind sensor: the ROS node feeds no 'wind', so the core passes set_wind(None) and
+    nothing reports the gust. The estimator allows an unseen change up to its gust limit (6 m/s by
+    default): the estimate stays within 3 sigma (measured 0.26 / 0.46 in hover, 0.41 / 0.49 in the
+    cruise) and position_trusted drops within 2 s of the loss, before the true error reaches 1 m
+    (1.70 s at 0.22 m; 1.68 s at 0.73 m). `base` (4a06fb3) and `before` (883c9cd) give pos / vel of
+    3 sigma, the flag's time and the true error then: 883c9cd, which widened only by a measured wind,
+    was outside 3 sigma and flagged at 6.18 m and 3.30 m; 4a06fb3 flagged the hover gust at 3.28 s
+    and 1.89 m, and the cruise at 1.12 s and 1.94 m, with its velocity kept while the vehicle braked
+    (1.19 / 1.49 x 3 sigma). The trajectory is 883c9cd's: only the covariance changes."""
+    run = Run(*args, wind_sensor=False, **kw)
+    assert run.displacement_from_loss() > 9.0                 # the gust is real: 12.9 m and 52.9 m
+    lost = np.flatnonzero(run.lost)
+    flagged = next(k for k in lost if not run.status[k]['position_trusted'])
+    assert run.t[flagged] - run.t[lost[0]] < 2.0
+    assert np.linalg.norm(run.est_pos[flagged] - run.true_pos[flagged]) < 1.0
     run.assert_honest()
