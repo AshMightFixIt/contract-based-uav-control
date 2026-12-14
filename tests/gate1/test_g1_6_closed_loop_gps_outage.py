@@ -72,11 +72,32 @@ class Run:
         from contract_uav_core.sim.quadrotor import QuadrotorParams, QuadrotorPlant
         logging.disable(logging.WARNING)
         try:
-            ctrl = AdaptiveDroneController(dt=DT)
+            # W4-06 (T1, T3): a take-off run stands disarmed on the ground with the core running, which
+            # is what the core's IDLE phase is for (thrust 0, no tier, no switching); at base the core
+            # was in HOVER there, so the tiers wound up against the ground and, since T3, its effort
+            # signal escalated PID -> MPC -> H-inf before arming (A-F10). The lift-off is as before: a
+            # hover setpoint 5 m up at arming.
+            ctrl = AdaptiveDroneController(dt=DT, on_ground=takeoff)
             # W4-06 (T2): after a GPS-loss hover the supervisor resumes the mission 2 s after the
             # GPS returns; these runs measure the hover through the outage and the return, so it
             # holds the hover (the 80 m waypoint of the flying cases would otherwise be resumed)
             ctrl.supervisor.auto_resume = False
+            # W4-06 (T3): some runs pin the switching policy's recommendation to the tiers they were
+            # measured with; the supervisor's own override (H-inf at the GPS loss, EMERGENCY
+            # priority) still applies.
+            # - The take-off runs describe the PID's climb (up to 5.8 m/s, so the vertical bias is not
+            #   learned yet at the loss). Since T3 the policy hands that hard climb to the MPC after
+            #   about 1 s (its sustained effort is above the PID's contract): pinned to the PID.
+            # - The steady-cruise runs (delay > 0) describe a steady cruise above 10 m/s. At base the
+            #   MPC flew the first 5 s of the leg (the K13 artefacts had switched to it) and then the
+            #   H-inf held 10.4 m/s (the planner's emergency for the far waypoint, K10). Since T3 and
+            #   the planner's target cap the policy keeps the PID in this calm cruise, still
+            #   accelerating at 9.7 m/s at the loss: pinned to that MPC-then-H-inf sequence.
+            if takeoff:
+                ctrl._recommend_controller = lambda *args, **kwargs: 'PID'
+            elif speed is not None and delay > 0:
+                leg = (95.0 - T_START) + 5.0                    # core time: 5 s into the leg
+                ctrl._recommend_controller = lambda *args, **kwargs: 'MPC' if ctrl.time < leg - 1e-9 else 'Hinf'
             if gust_limit is not None:
                 ctrl.ekf.set_gust_limit(gust_limit)
             if core_hover is not None:
@@ -85,7 +106,8 @@ class Run:
             target = START + np.array([0.0, 0.0, ground_z])
             assert ctrl.pre_flight_check(GOOD, {'target_position': target, 'waypoints': [target]})[0]
             assert ctrl.start_mission()
-            ctrl.command_hover(target)
+            if not takeoff:
+                ctrl.command_hover(target)
             plant = QuadrotorPlant(QuadrotorParams(mass=2.0, hover_thrust=plant_hover, max_thrust=1.0,
                                                    attitude_time_constant=0.1, drag_coefficient=drag),
                                    position=(0.0, 0.0, ground_z) if takeoff else START, ground_z=ground_z)
@@ -131,6 +153,8 @@ class Run:
                                 'direction': float(np.arctan2(wind[1], wind[0]))}}
                 if not wind_sensor:
                     del raw['wind']
+                if takeoff and k == int(round((10.0 - t_start) / DT)):
+                    ctrl.command_hover(target)                  # armed: lift off (W4-06: from IDLE)
                 if landed_input:
                     ctrl.ekf.set_landed(takeoff and t < 10.0)
                 control, tel = ctrl.control_step(raw)

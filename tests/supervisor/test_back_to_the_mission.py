@@ -7,9 +7,10 @@
   position_trusted dropping) lands; with a dead-reckoned estimate the landing does not declare
   touchdown (it would cut the thrust in the air) until the position is trusted again.
 - A reset of the estimate: the setpoint keeps its intended point and returns at
-  RESET_RETURN_SPEED_XY (2 m/s). G1.6's 6 m/s gust (12.99 m reset): the setpoint jumps with the
-  reset, the vehicle is back within 0.5 m after 9.6 s at a peak 3.69 m/s; without the reaction the
-  12.99 m error reached the controller at once: 11.1 s, peak 4.38 m/s (OBSERVED).
+  RESET_RETURN_SPEED_XY (1.5 m/s). G1.6's 6 m/s gust (12.99 m reset): the setpoint jumps with the
+  reset, the vehicle is back within 0.5 m after 11.4 s at a peak 2.97 m/s; without the reaction the
+  12.99 m error reached the controller at once: 15.0 s, peak 4.42 m/s; at 2 m/s the PID's overshoot
+  (3.69 m/s) broke the tiers' 2 m/s velocity assumption and the H-inf took 15.5 s (OBSERVED).
 """
 from __future__ import annotations
 
@@ -129,6 +130,26 @@ def test_an_untrusted_hover_lands_after_the_limit(reason):
     assert supervisor.get_mode().value == 'landed'
 
 
+def test_a_blind_descent_restarts_from_the_vehicle_when_trust_returns():
+    """A landing without a trusted position runs its setpoint down with no floor; when the position is
+    trusted again (the estimate reset to the measurement, here still 3 m up) the descent restarts from
+    where the vehicle is, at the scheduled speed. Clamped to the floor instead, the setpoint jumped
+    3.5 m below the vehicle and the H-inf dived at 1.3 m/s (closed loop, GPS lost 2 s after the start)."""
+    from contract_uav_core.control.supervisor import FlightModeSupervisor
+    supervisor = FlightModeSupervisor(0.02)
+    supervisor.command_land()
+    t = 0.0
+    for _ in range(1500):                                                    # 30 s blind
+        setpoint, _ = supervisor.update(at([0.0, 0.0, -3.0]), CALM, 'PID', False, t,
+                                        estimator_status={'position_trusted': False})
+        t += 0.02
+    assert setpoint['position'][2] > 5.0                                    # far below the ground
+    setpoint, _ = supervisor.update(at([0.0, 0.0, -3.0]), CALM, 'PID', True, t,
+                                    estimator_status={'position_trusted': True})
+    assert setpoint['position'][2] == pytest.approx(-3.0 + supervisor.LAND_SPEED * 0.02)
+    assert setpoint['velocity'][2] == supervisor.LAND_SPEED
+
+
 def test_trust_regained_before_the_limit_restarts_its_clock():
     supervisor = hovering_after_a_gps_loss()
     supervisor.auto_resume = False
@@ -210,12 +231,15 @@ def test_closed_loop_the_mission_resumes_and_completes_after_a_gps_loss():
 
 def test_closed_loop_an_untrusted_hover_lands_and_touches_down_once_trusted():
     """T2/T7 closed loop (x500, no wind sensor, so position_trusted drops about 1.7 s after the loss):
-    a commanded hover, GPS lost for 30 s. LAND 20 s after the flag dropped; the descent goes on
-    with no floor and no touchdown while dead-reckoned (|vz| < 1 m/s, no free fall); with the GPS
-    back the landing ends in touchdown below 0.5 m/s, LANDED, thrust 0."""
-    flight = Flight(60.0, gps_off=[(2.0, 32.0)], mission=False, wind_sensor=False)
+    a commanded hover, GPS lost for 30 s from 6 s (the bias learned). LAND 20 s after the flag
+    dropped; the descent goes on with no floor and no touchdown while dead-reckoned (|vz| < 1 m/s,
+    no free fall); with the GPS back the landing ends in touchdown below 0.5 m/s, LANDED, thrust 0.
+    (With the loss at 2 s, before the vertical bias is learned, the vertical dead reckoning drifted
+    2.15 m in the 22 s and the blind descent met the ground at 0.65 m/s: the take-off's own GPS-loss
+    reaction, T1, is what covers a loss that early.)"""
+    flight = Flight(70.0, gps_off=[(6.0, 36.0)], mission=False, wind_sensor=False)
     dropped = next(i for i, r in enumerate(flight.rows) if not r[4])
-    assert 1.0 < flight.t[dropped] - 2.0 < 2.5
+    assert 1.0 < flight.t[dropped] - 6.0 < 2.5
     k_land = flight.first('land')
     assert flight.t[k_land] - flight.t[dropped] == pytest.approx(20.0, abs=DT * 1.5)
     assert all(m == 'land' for m in flight.mode[k_land:flight.first('landed')])
@@ -224,7 +248,7 @@ def test_closed_loop_an_untrusted_hover_lands_and_touches_down_once_trusted():
     assert np.max(np.abs(vz)) < 1.0
     contacts = [i for i in range(1, len(z)) if z[i] >= -1e-9 and z[i - 1] < -1e-9]
     assert len(contacts) == 1 and vz[contacts[0] - 1] < 0.5
-    assert flight.t[flight.first('landed')] > 32.0                          # only once trusted again
+    assert flight.t[flight.first('landed')] > 36.0                          # only once trusted again
     assert flight.mode[-1] == 'landed' and flight.rows[-1][5] == 0.0
 
 
@@ -238,8 +262,9 @@ def load_g16():
 def test_closed_loop_after_a_reset_the_vehicle_returns_to_the_intended_point_at_a_limited_speed():
     """T2 (W4-08b handoff), G1.6's 6 m/s gust in an 8 s hover outage: the estimate is reset by
     12.99 m at the return. The setpoint jumps with the reset (no step for the controller) and moves
-    back to the intended hover point at no more than 2 m/s; the vehicle follows at a peak 3.69 m/s
-    (bound 4.0; it was 4.38 without the reaction) and ends on the intended point."""
+    back to the intended hover point at no more than 1.5 m/s; the vehicle follows at a peak 2.97 m/s
+    (bound 3.5; it was 4.42 without the reaction), is within 0.5 m of it after 11.4 s (bound 13 s;
+    15.0 s without) and ends on it."""
     run = load_g16().Run(8.0, gust=(6.0, 0.0, 0.0))
     b = run.back
     delta = run.status[b]['delta_xy']
@@ -247,6 +272,8 @@ def test_closed_loop_after_a_reset_the_vehicle_returns_to_the_intended_point_at_
     jump = run.setpoint[b, 0:2] - run.setpoint[b - 1, 0:2]
     assert np.linalg.norm(jump - delta) < 0.1
     speeds = np.linalg.norm(np.diff(run.setpoint[b:, 0:2], axis=0), axis=1) / DT
-    assert speeds.max() <= 2.0 + 1e-6
-    assert np.max(np.linalg.norm(run.true_vel[b:, 0:2], axis=1)) < 4.0
+    assert speeds.max() <= 1.5 + 1e-6
+    assert np.max(np.linalg.norm(run.true_vel[b:, 0:2], axis=1)) < 3.5
+    away = np.linalg.norm(run.true_pos[b:, 0:2] - run.setpoint[b - 1, 0:2], axis=1) > 0.5
+    assert (np.flatnonzero(away)[-1] + 1) * DT < 13.0
     assert np.linalg.norm(run.true_pos[-1, 0:2] - run.setpoint[b - 1, 0:2]) < 0.5

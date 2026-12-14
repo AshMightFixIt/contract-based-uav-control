@@ -52,3 +52,23 @@ def test_a_commanded_hover_does_not_brake():
     supervisor.command_hover(np.array([1.0, 2.0, -5.0]))
     setpoint, _ = supervisor.update(state(5.0, 2.0), CALM, 'PID', False, 2.0)
     assert np.array_equal(setpoint['position'], [1.0, 2.0, -5.0]) and not supervisor.hover_braking
+
+
+def test_braking_ends_after_the_brake_time_even_if_the_vehicle_creeps_on():
+    """A tier whose integral pushes on can hold the speed above HOVER_BRAKE_SPEED (an H-inf already
+    active in the cruise kept its drag compensation and crept on at 0.7-1 m/s in G1.6). The point is
+    captured after HOVER_BRAKE_TIME (5 s) of braking, so the hold can pull back."""
+    from contract_uav_core.control.supervisor import FlightModeSupervisor
+    supervisor = FlightModeSupervisor(0.02)
+    supervisor.set_waypoints([np.array([80.0, 0.0, -5.0])])
+    supervisor.update(state(10.0, 3.0), CALM, 'Hinf', True, 5.0)
+    t, x = 5.02, 10.0
+    while t < 5.02 + supervisor.HOVER_BRAKE_TIME - 0.01:
+        setpoint, _ = supervisor.update(state(x, 0.8), CALM, 'Hinf', False, t)
+        assert supervisor.hover_braking and setpoint['position'][0] == x
+        x, t = x + 0.8 * 0.02, t + 0.02
+    setpoint, _ = supervisor.update(state(x, 0.8), CALM, 'Hinf', False, t)
+    assert not supervisor.hover_braking
+    captured = setpoint['position'][0]
+    setpoint, _ = supervisor.update(state(x + 1.0, 0.8), CALM, 'Hinf', False, t + 0.02)
+    assert setpoint['position'][0] == captured

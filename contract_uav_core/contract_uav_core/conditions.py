@@ -1,13 +1,39 @@
 """
 System-condition estimation for AdaptiveDroneController (core.py).
 
-estimate_system_conditions, moved unchanged from adaptive_control_system.py. It
-reads and updates the controller's wind_estimate_filtered, wind_filter_alpha and
+estimate_system_conditions, moved from adaptive_control_system.py. It reads and
+updates the controller's wind_estimate_filtered, wind_filter_alpha and
 last_wind_sensor, which core.py sets.
+
+W4-06 (T3, K13), two of the switching signals:
+- control_effort is the thrust demand normalised by the active tier's thrust
+  model (normalised_effort): the fraction of the thrust authority in use, 0 at
+  hover, 1 at max_thrust (climbing) or min_thrust (descending). It was the raw
+  thrust, compared with contract limits that sit below hover (0.375 for the PID
+  at 0.5 m/s of wind), and the switching policy was given a fixed 0.5.
+- disturbance is not estimated: 0.0. The contracts' disturbance is a torque (Nm)
+  and the attitude-and-thrust interface has no torque path; the torques the
+  tiers compute reach no plant and not PX4. It was the norm of the tier's own
+  torque command capped at 3 (and 0 in the policy). The acceleration the vehicle
+  has beyond its command (drag, wind, a hover error) is the estimator's
+  command_bias (m/s^2); it is not a torque and the wind already enters as
+  wind_speed, so it is not used for switching either.
 """
 
 import numpy as np
 from typing import Dict
+
+
+def normalised_effort(thrust: float, hover_thrust: float, min_thrust: float = 0.0,
+                      max_thrust: float = 1.0) -> float:
+    """The thrust demand as a fraction of the authority in its direction (W4-06, T3): (thrust - hover)
+    / (max - hover) above hover, (hover - thrust) / (hover - min) below; 0 at hover, 1 at a limit."""
+    thrust = float(thrust)
+    if thrust >= hover_thrust:
+        span = max_thrust - hover_thrust
+        return (thrust - hover_thrust) / span if span > 0.0 else 0.0
+    span = hover_thrust - min_thrust
+    return (hover_thrust - thrust) / span if span > 0.0 else 0.0
 
 
 class ConditionsMixin:
@@ -31,7 +57,10 @@ class ConditionsMixin:
 
         wind_speed: Estimated from lateral drift (unexpected motion).
 
-        disturbance: Estimated from control torques magnitude.
+        disturbance: not estimated, 0.0 (module docstring).
+
+        control_effort: control['thrust'] (the tier's thrust demand) normalised by the active
+            tier's hover thrust and limits (normalised_effort).
         """
         target_position = setpoint.get('position', state['position'])
         position_diff = target_position - state['position']
@@ -82,14 +111,18 @@ class ConditionsMixin:
             # Use max of sensor reading and drift-based estimate
             wind_estimate = max(wind_estimate, sensor_wind)
 
-        # Disturbance from control effort (also filtered for stability)
-        raw_disturbance = np.linalg.norm(control.get('torques', np.zeros(3)))
-        disturbance = min(raw_disturbance, 3.0)  # Cap disturbance estimate
+        # Disturbance: not estimated (module docstring); the contracts need the input, so it is 0
+        disturbance = 0.0
+
+        # Effort: the thrust demand normalised by the active tier's thrust model (T3)
+        tier = self.controller_switcher.controllers[self.controller_switcher.get_active_controller()]
+        effort = normalised_effort(control.get('thrust', tier.hover_thrust), tier.hover_thrust,
+                                   tier.min_thrust, tier.max_thrust)
 
         return {
             'position_error': tracking_error,
             'velocity_error': velocity_error,
             'wind_speed': wind_estimate,
             'disturbance': disturbance,
-            'control_effort': control.get('thrust', 0.5)
+            'control_effort': effort
         }

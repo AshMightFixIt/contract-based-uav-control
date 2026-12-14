@@ -45,8 +45,16 @@ class TelemetryMixin:
                      control: Dict[str, np.ndarray],
                      cbf_intervened: bool,
                      estimation_ok: bool,
-                     planner_info: Dict) -> Tuple[str, str]:
-        """Steps 11-14 of control_step. Returns (active_controller, flight_mode)."""
+                     planner_info: Dict,
+                     nominal_control: Optional[Dict[str, np.ndarray]] = None) -> Tuple[str, str]:
+        """Steps 11-14 of control_step. Returns (active_controller, flight_mode).
+
+        The controller monitor (W4-06, T3) checks the active tier with the values the switching
+        policy uses: position_error is the estimator's error sqrt(trace P) of the position (it
+        was the distance to the target), computation_time the MPC's last solve time (it was
+        missing), control_effort the tier's thrust demand (nominal_control, before the safety
+        filter) normalised by its thrust model. The actuator monitor keeps the thrust sent.
+        """
         # 11. Update runtime monitors
         self.runtime_monitor.update_wind_estimate(
             state_dict['velocity'],
@@ -60,11 +68,17 @@ class TelemetryMixin:
 
         # 12. Contract monitoring
         active_controller = self.controller_switcher.get_active_controller()
-        # Re-estimate conditions with actual control output
-        system_conditions = self.estimate_system_conditions(state_dict, setpoint, control)
+        # Re-estimate conditions with the tier's thrust demand; the monitor's values (T3)
+        system_conditions = self.estimate_system_conditions(
+            state_dict, setpoint, control if nominal_control is None else nominal_control)
+        monitor_values = dict(system_conditions)
+        monitor_values['position_error'] = float(np.sqrt(np.trace(self.ekf.get_covariance()[0:3, 0:3])))
+        mpc = self.controller_switcher.controllers.get('MPC')
+        if mpc is not None:
+            monitor_values['computation_time'] = getattr(mpc, 'last_solve_time', 0.0)
         self.contract_monitor.monitor_runtime(
             f"controller_{active_controller}",
-            system_conditions,
+            monitor_values,
             self.time
         )
 

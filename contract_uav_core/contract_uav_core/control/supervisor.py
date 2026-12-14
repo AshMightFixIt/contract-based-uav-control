@@ -76,8 +76,13 @@ class FlightModeSupervisor:
     flight mode, contract status, and sensor availability.
     """
 
-    # After a GPS loss, the hover point is captured once the estimated speed is below this (m/s)
+    # After a GPS loss, the hover point is captured once the estimated speed is below this (m/s),
+    # or after HOVER_BRAKE_TIME of braking at the latest: a tier whose integral pushes on (an H-inf
+    # already active in the cruise keeps its drag compensation) would otherwise hold the speed above
+    # it, and with the point following the vehicle nothing would ever unwind the integral (G1.6: a
+    # creep at 0.7-1 m/s that never stopped). From 10 m/s the tiers' 0.22 rad tilt brakes in 4-5 s.
     HOVER_BRAKE_SPEED = 0.3
+    HOVER_BRAKE_TIME = 5.0      # s
     # The hover reasons of a lost position: the GPS, or an untrusted estimate (T7); both resume (T2)
     POSITION_LOSS_REASONS = ('gps_loss', 'position_untrusted')
 
@@ -127,8 +132,11 @@ class FlightModeSupervisor:
     # 0.65 m (untrusted for about 17 s); the dead-reckoned estimate keeps worsening after that.
     UNTRUSTED_HOVER_LIMIT = 20.0  # s
     # After a reset of the estimate (W4-08b: xy_reset_counter / delta_xy, z_reset_counter / delta_z)
-    # the setpoint keeps its intended point and the vehicle returns to it at these speeds.
-    RESET_RETURN_SPEED_XY = 2.0   # m/s (the estimator's own glide speed, MAX_RECOVERY_SPEED)
+    # the setpoint keeps its intended point and the vehicle returns to it at these speeds. 1.5 m/s
+    # keeps the PID's overshoot of the moving setpoint (2.97 m/s peak after G1.6's 13 m reset) near
+    # the tiers' 2 m/s velocity-error assumption, so a nominal tier flies the return (11.4 s); at
+    # 2 m/s the PID peaked at 3.69 m/s, the policy handed the return to the H-inf and it took 15.5 s.
+    RESET_RETURN_SPEED_XY = 1.5   # m/s
     RESET_RETURN_SPEED_Z = 1.0    # m/s
 
     def __init__(self, dt: float = 0.02, *, on_ground: bool = False):
@@ -156,6 +164,7 @@ class FlightModeSupervisor:
         self.hover_position = np.array([0.0, 0.0, -5.0])
         self.hover_yaw = 0.0
         self.hover_braking = False
+        self.hover_brake_start = 0.0
         self.hover_reason: Optional[str] = None
 
         # The ground (T1): its z, whether the supervisor has used a ground phase (then the core feeds
@@ -305,7 +314,7 @@ class FlightModeSupervisor:
 
         # Check automatic mode transitions
         self._check_transitions(state, system_conditions, gps_available, current_time)
-        self._update_hover_brake(state)
+        self._update_hover_brake(state, current_time)
         self._update_phase(state, current_time)
         self._decay_reset_offset()
 
@@ -339,6 +348,7 @@ class FlightModeSupervisor:
         self._set_mode(FlightMode.HOVER, current_time)
         self.hover_reason = reason
         self.hover_braking = braking
+        self.hover_brake_start = current_time
 
     def _check_transitions(self, state, conditions, gps_available, current_time):
         """Automatic mode transitions based on conditions.
@@ -588,7 +598,7 @@ class FlightModeSupervisor:
         self._set_mode(FlightMode.LANDED, current_time)
         logger.info("Touchdown: LANDED")
 
-    def _update_hover_brake(self, state):
+    def _update_hover_brake(self, state, current_time):
         """HOVER after a GPS loss holds where the vehicle stops, as PX4's Hold does (W4-06; the
         W4-08b handoff's choice): while braking the hover point follows the estimated position
         (with zero velocity), so the controller only damps the speed, and it is captured once the
@@ -602,7 +612,8 @@ class FlightModeSupervisor:
             self.hover_braking = False
             return
         self.hover_position = state['position'].copy()
-        if np.linalg.norm(state['velocity']) < self.HOVER_BRAKE_SPEED:
+        if (np.linalg.norm(state['velocity']) < self.HOVER_BRAKE_SPEED
+                or current_time - self.hover_brake_start >= self.HOVER_BRAKE_TIME - 1e-9):
             self.hover_braking = False
 
     # --- setpoints ----------------------------------------------------------------------------------

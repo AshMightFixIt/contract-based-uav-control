@@ -2,9 +2,25 @@
 Controller-recommendation policy for AdaptiveDroneController (core.py).
 
 The multi-factor switching signals A-E and the rule chain that turns them into
-a recommended controller, moved unchanged from step 7 of control_step in
+a recommended controller, moved from step 7 of control_step in
 adaptive_control_system.py. control_step calls _recommend_controller and hands
 the result to the flight-mode supervisor.
+
+W4-06 (T3, K13), the signals now mean something (the contract values are W4-11's):
+- B, guarantee violation: the active tier's thrust demand, normalised by its
+  thrust model (conditions.normalised_effort) and low-passed over EFFORT_TIME
+  (a sustained demand, not a one-step spike), above the contract's predicted
+  control_effort_max; or, while the tracking error grows (trend > 0.5 m/s), the
+  observed tracking error above tracking_error_max. The contracts' lower effort
+  bounds (0.1 PID/MPC, 0.2 H-inf) say the tier uses at least that much of its
+  authority; a tier at hover uses none, which is no reason to escalate, so only
+  the upper bound counts. It used to compare the fixed 0.5 with a bound of 0.375.
+- E, error trend: the derivative of the observed tracking error, low-passed with
+  TREND_TIME, started from the first error after each change of target (mode or
+  waypoint) instead of from 0. It used to be the raw difference from a 0 start
+  (24 m/s at t = 0, a PID -> MPC switch) and jumped at each waypoint (33 m/s).
+- D, the estimator's uncertainty sqrt(trace P), and the MPC's solve time are as
+  before; the disturbance is not estimated (conditions.py).
 """
 
 import numpy as np
@@ -16,6 +32,35 @@ logger = logging.getLogger(__name__)
 
 class SwitchingPolicyMixin:
     """Step 7 of control_step: the controller the contracts recommend."""
+
+    # Signal E: the time constant (s) of the low-pass on the tracking error's derivative. A step of
+    # the error by d gives a trend of at most d / TREND_TIME (the escalation threshold is 3 m/s).
+    TREND_TIME = 1.0
+    # Signal B's effort: the normalised thrust demand low-passed with this time constant (s), so a
+    # sustained demand counts against the contract's steady-state bound and a one-step spike does
+    # not (the first step's demand, while the estimate converges from zero, was 0.40 > 0.38).
+    EFFORT_TIME = 1.0
+
+    def _sustained_effort(self, effort: float) -> float:
+        """Signal B's effort (T3): the normalised thrust demand, low-passed with EFFORT_TIME from 0."""
+        value = getattr(self, '_effort_filtered', 0.0)
+        value += min(self.dt / self.EFFORT_TIME, 1.0) * (effort - value)
+        self._effort_filtered = value
+        return value
+
+    def _error_trend(self, observed_tracking_error: float) -> float:
+        """Signal E (T3): the low-passed derivative of the observed tracking error, restarted (0) at
+        the first step after a change of target: of the supervisor's mode or waypoint."""
+        key = (self.supervisor.get_mode(), self.supervisor.current_waypoint_idx)
+        previous = getattr(self, '_prev_tracking_error', None)
+        if previous is None or getattr(self, '_trend_key', None) != key:
+            self._trend_key = key
+            self._error_trend_value = 0.0
+        else:
+            raw = (observed_tracking_error - previous) / self.dt
+            self._error_trend_value += min(self.dt / self.TREND_TIME, 1.0) * (raw - self._error_trend_value)
+        self._prev_tracking_error = observed_tracking_error
+        return self._error_trend_value
 
     def _recommend_controller(self,
                               system_conditions: Dict[str, float],
@@ -42,6 +87,7 @@ class SwitchingPolicyMixin:
         # The horizon planner can further escalate (never downgrade) on top of this.
 
         check_conditions = system_conditions.copy()
+        check_conditions['control_effort'] = self._sustained_effort(system_conditions.get('control_effort', 0.0))
         mpc_ctrl = self.controller_switcher.controllers.get('MPC')
         if mpc_ctrl:
             check_conditions['computation_time'] = getattr(mpc_ctrl, 'last_solve_time', 0.01)
@@ -55,9 +101,9 @@ class SwitchingPolicyMixin:
         # Observed tracking performance (contract output, distinct from EKF estimation error)
         observed_tracking_error = system_conditions.get('position_error', 0.0)
 
-        # E: Error trend — proactive escalation before conditions become unrecoverable
-        error_trend = (observed_tracking_error - self._prev_tracking_error) / self.dt
-        self._prev_tracking_error = observed_tracking_error
+        # E: Error trend — proactive escalation before conditions become unrecoverable (T3: filtered,
+        # restarted at each change of target)
+        error_trend = self._error_trend(observed_tracking_error)
         error_rising_fast = error_trend > 3.0   # m/s equivalent — diverging, not just noisy
 
         # Dual-sensor failure: GPS + IMU both gone → dead-reckoning only → force H-inf
@@ -74,24 +120,28 @@ class SwitchingPolicyMixin:
         if mpc_contract:
             mpc_ok, _ = mpc_contract.check_assumptions(check_conditions)
 
-        # B: Guarantee violation — check if active controller exceeds its promised bound.
-        # IMPORTANT: Guarantees are steady-state bounds. During waypoint approach the
-        # drone is deliberately closing distance, so observed_tracking_error is naturally
-        # large and transient. Checking guarantees while error_trend < 0 (approaching)
-        # causes spurious H-inf escalation. Only raise the flag when error is growing.
+        # B: Guarantee violation — check if active controller exceeds its promised bound (T3):
+        # its normalised effort above control_effort_max at any time, or its tracking error above
+        # tracking_error_max while the error grows. Guarantees are steady-state bounds: during a
+        # waypoint approach the drone is deliberately closing distance, so the tracking error is
+        # large and transient, and checking it while approaching caused spurious escalation.
         active_ctrl = self.controller_switcher.get_active_controller()
         active_contract = self.contract_monitor.controller_contracts.get(active_ctrl)
         guarantee_violated = False
-        if active_contract and error_trend > 0.5:   # only check when error is growing
-            guar_vals = check_conditions.copy()
-            guar_vals['tracking_error'] = observed_tracking_error   # observed output
-            g_ok, g_margins = active_contract.check_guarantees(guar_vals)
-            if not g_ok:
+        if active_contract:
+            bounds = active_contract.predict_guarantees(check_conditions)
+            effort = check_conditions.get('control_effort', 0.0)
+            effort_high = effort > bounds.get('control_effort_max', float('inf'))
+            tracking_high = (error_trend > 0.5
+                             and observed_tracking_error > bounds.get('tracking_error_max', float('inf')))
+            if effort_high or tracking_high:
                 guarantee_violated = True
                 logger.warning(
                     f"Guarantee violation: {active_ctrl} "
-                    f"tracking={observed_tracking_error:.2f}m trend={error_trend:.1f}m/s "
-                    f"margins={g_margins}"
+                    f"{'effort' if effort_high else 'tracking'}: effort={effort:.2f} "
+                    f"(max {bounds.get('control_effort_max', float('inf')):.2f}), "
+                    f"tracking={observed_tracking_error:.2f}m "
+                    f"(max {bounds.get('tracking_error_max', float('inf')):.2f}), trend={error_trend:.1f}m/s"
                 )
 
         # C: Predicted tracking error — choose quantitatively better controller

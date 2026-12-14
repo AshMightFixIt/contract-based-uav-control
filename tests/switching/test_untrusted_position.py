@@ -87,10 +87,10 @@ def test_the_policy_counts_an_untrusted_position_as_no_gps():
 
 
 def test_closed_loop_passthrough_with_a_poor_px4_eph_hovers_on_that_step_and_resumes():
-    """T7 closed loop (x500, estimator_mode='passthrough', PX4's estimate valid throughout): PX4
-    reports eph 6 m for 3 s from t = 4 s, so the position is untrusted (eph > 5 m): HOVER and H-inf on
-    that very step (EMERGENCY priority), back to TRACK 2 s after eph is good again, and the mission
-    completes."""
+    """T7 closed loop (x500, estimator_mode='passthrough', PX4's estimate valid throughout): in the
+    middle of a 30 m leg PX4 reports eph 6 m for 3 s from t = 2.5 s, so the position is untrusted
+    (eph > 5 m): HOVER and H-inf on that very step (EMERGENCY priority), back to TRACK 2 s after eph
+    is good again, and the mission completes."""
     from contract_uav_core.config.airframe import load_airframe
     from contract_uav_core.core import AdaptiveDroneController
     from contract_uav_core.interfaces import AttitudeThrustCommand, SwitchPriority
@@ -99,14 +99,15 @@ def test_closed_loop_passthrough_with_a_poor_px4_eph_hovers_on_that_step_and_res
     try:
         ctrl = AdaptiveDroneController(dt=DT, airframe='x500_sitl', use_horizon_planner=False,
                                        estimator_mode='passthrough')
-        assert ctrl.pre_flight_check(GOOD, {'target_position': WPS[0], 'waypoints': WPS})[0]
+        wps = [np.array([30.0, 0.0, -5.0]), np.array([30.0, 10.0, -5.0])]
+        assert ctrl.pre_flight_check(GOOD, {'target_position': wps[0], 'waypoints': wps})[0]
         ctrl.start_mission()
         plant = QuadrotorPlant(QuadrotorParams.from_airframe(load_airframe('x500_sitl')), position=(0, 0, -5))
         rng = np.random.default_rng(2)
         s, rows = plant.state, []
         for k in range(int(round(40.0 / DT))):
             t = k * DT
-            poor = 4.0 - 1e-9 <= t < 7.0 - 1e-9
+            poor = 2.5 - 1e-9 <= t < 5.5 - 1e-9
             raw = {'gps': {'position': s.position + rng.normal(0, 0.01, 3),
                            'velocity': s.velocity + rng.normal(0, 0.01, 3),
                            'valid': True, 'satellites': 12, 'hdop': 0.8,
@@ -121,10 +122,10 @@ def test_closed_loop_passthrough_with_a_poor_px4_eph_hovers_on_that_step_and_res
     finally:
         logging.disable(logging.NOTSET)
     k = next(i for i, r in enumerate(rows) if not r[3])
-    assert rows[k][0] == pytest.approx(4.0) and rows[k - 1][1] == 'track'
+    assert rows[k][0] == pytest.approx(2.5) and rows[k - 1][1] == 'track' and rows[k - 1][2] != 'Hinf'
     assert rows[k][1] == 'hover' and rows[k][2] == 'Hinf'
     hinf = [r for r in ctrl.controller_switcher.switch_history if r.to_controller == 'Hinf']
-    assert hinf and hinf[0].time == pytest.approx(4.0) and hinf[0].priority is SwitchPriority.EMERGENCY
+    assert hinf and hinf[0].time == pytest.approx(2.5) and hinf[0].priority is SwitchPriority.EMERGENCY
     k_track = next(i for i in range(k, len(rows)) if rows[i][1] == 'track')
-    assert rows[k_track][0] == pytest.approx(9.0, abs=1.5 * DT)              # 2 s after eph is good
+    assert rows[k_track][0] == pytest.approx(7.5, abs=1.5 * DT)              # 2 s after eph is good
     assert ctrl.supervisor.get_status()['mission_complete']

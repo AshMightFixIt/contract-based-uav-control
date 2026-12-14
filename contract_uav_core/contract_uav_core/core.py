@@ -224,8 +224,10 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         self.wind_estimate_filtered = 0.0
         self.wind_filter_alpha = 0.15  # Moderate smoothing - responsive but stable
 
-        # Multi-factor switching state
-        self._prev_tracking_error = 0.0   # for error-trend detection
+        # Multi-factor switching state: signal E's last tracking error (None: restart) and the last
+        # thrust demand of a tier, for the effort signal (T3)
+        self._prev_tracking_error = None
+        self._last_thrust_demand = self.hover_thrust
 
         # Data logging. flight_log_len: None keeps every step (a list), N > 0 the
         # newest N (a deque), 0 none (telemetry.py; W4-07, A-R4)
@@ -330,10 +332,9 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         # 4. Get current setpoint for condition estimation (before supervisor update)
         current_setpoint = self.supervisor.get_current_setpoint(state_dict, self.time)
 
-        # 5. Estimate system conditions
-        # Use a neutral control for initial estimation
+        # 5. Estimate system conditions, with the last thrust demand of a tier (T3: it was a fixed 0.5)
         system_conditions = self.estimate_system_conditions(
-            state_dict, current_setpoint, {'thrust': 0.5, 'torques': np.zeros(3)}
+            state_dict, current_setpoint, {'thrust': self._last_thrust_demand, 'torques': np.zeros(3)}
         )
 
         # 6. [NEW] Horizon Planner - predictive contract cascade
@@ -407,6 +408,9 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
             nominal_control = self.controller_switcher.compute_control(state_dict, setpoint)
             if 'thrust' in setpoint:
                 nominal_control['thrust'] = float(setpoint['thrust'])
+        self._last_thrust_demand = (self.controller_switcher.controllers[
+            self.controller_switcher.get_active_controller()].hover_thrust if on_the_ground
+            else float(nominal_control['thrust']))
 
         # 10. CBF safety filter, told the flight phase and the ground (T5: no altitude floor near it)
         self.cbf_filter.set_flight_phase(mode.value)
@@ -431,7 +435,8 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
 
         # 11.-14. Runtime monitors, contract monitoring and the flight log (telemetry.py)
         active_controller, flight_mode = self._record_step(
-            raw_sensors, state_dict, setpoint, control, cbf_intervened, estimation_ok, planner_info
+            raw_sensors, state_dict, setpoint, control, cbf_intervened, estimation_ok, planner_info,
+            nominal_control=nominal_control
         )
 
         # 15. Telemetry
