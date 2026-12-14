@@ -88,6 +88,15 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
     DT_MAX_FACTOR = 2.0
     OVERRUN_FACTOR = 1.5
 
+    # The horizon planner reads a target more than 15 m away as lost tracking: it adds
+    # (distance - 15) * 0.3 to its tracking error (planning/integrated_planner.py, _convert_state,
+    # max_reasonable_distance), so any waypoint more than 31.7 m away put it over its 5 m safety
+    # limit and into emergency. Since T4 its emergency switches to H-inf at once (EMERGENCY
+    # priority), so a far waypoint turned a 10 m/s cruise into an H-inf one (W4-06). A far
+    # waypoint is not lost tracking: the core shows the planner the setpoint's direction at this
+    # range at most (_planner_target). The benchmarks' waypoints are at most 14.1 m apart.
+    PLANNER_TARGET_RANGE = 15.0  # m, the planner's max_reasonable_distance
+
     def __init__(self, dt: float = 0.02, use_horizon_planner: bool = True,
                  flight_log_len: Optional[int] = None, *,
                  airframe=None, gust_limit: Optional[float] = None):
@@ -285,8 +294,9 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
                 'battery_voltage': raw_sensors.get('battery', {}).get('voltage', 12.0),
             }
 
-            # Update target from supervisor
-            target = current_setpoint.get('position', self.current_target)
+            # Update target from supervisor, at most PLANNER_TARGET_RANGE away (see there)
+            target = self._planner_target(state_dict['position'],
+                                          current_setpoint.get('position', self.current_target))
 
             # Run horizon planner
             planner_controller, planner_emergency, planner_info = self.horizon_planner.update(
@@ -388,6 +398,15 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         if t is None:
             self.time += self.dt
         return control, telemetry
+
+    def _planner_target(self, position: np.ndarray, target: np.ndarray) -> np.ndarray:
+        """The target the core shows the horizon planner: the setpoint, moved toward the vehicle so
+        that it is at most PLANNER_TARGET_RANGE away (same direction)."""
+        offset = np.asarray(target, dtype=float) - position
+        distance = float(np.linalg.norm(offset))
+        if distance <= self.PLANNER_TARGET_RANGE:
+            return target
+        return position + offset * (self.PLANNER_TARGET_RANGE / distance)
 
     def _advance_clock(self, t: float) -> Tuple[float, float]:
         """control_step with a caller time t: set self.time, count, return (raw, clamped) dt."""

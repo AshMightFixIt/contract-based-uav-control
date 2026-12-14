@@ -38,6 +38,9 @@ class FlightModeSupervisor:
     flight mode, contract status, and sensor availability.
     """
 
+    # After a GPS loss, the hover point is captured once the estimated speed is below this (m/s)
+    HOVER_BRAKE_SPEED = 0.3
+
     def __init__(self, dt: float = 0.02):
         self.dt = dt
         self.mode = FlightMode.HOVER
@@ -52,9 +55,10 @@ class FlightModeSupervisor:
         self.waypoint_confirm_threshold = 5  # Need 5 consecutive checks within tolerance
         self.last_distance = float('inf')
 
-        # Hover state
+        # Hover state; hover_braking: after a GPS loss, braking before the hover point is captured
         self.hover_position = np.array([0.0, 0.0, -5.0])
         self.hover_yaw = 0.0
+        self.hover_braking = False
 
         # Landing state
         self.landing_descent_rate = 0.5  # m/s (positive = downward in NED)
@@ -123,6 +127,7 @@ class FlightModeSupervisor:
 
         # Check automatic mode transitions
         self._check_transitions(state, system_conditions, gps_available, current_time)
+        self._update_hover_brake(state)
 
         # Generate setpoint for current mode
         setpoint = self._generate_setpoint(state, current_time)
@@ -153,10 +158,11 @@ class FlightModeSupervisor:
                 self.emergency_altitude = min(state['position'][2] - 2.0, -5.0)
                 self.emergency_position = state['position'].copy()
 
-        # GPS loss during TRACK -> capture position and HOVER
+        # GPS loss during TRACK -> HOVER where the vehicle stops (brake, then hold)
         if self.mode == FlightMode.TRACK and not gps_available:
             self.hover_position = state['position'].copy()
             self.hover_yaw = state['attitude'][2]
+            self.hover_braking = True
             self.mode = FlightMode.HOVER
 
         # Recovery from EMERGENCY -> HOVER when conditions improve (after the mode cooldown)
@@ -172,6 +178,23 @@ class FlightModeSupervisor:
             self.previous_mode = old_mode
             self.last_transition_time = current_time
             logger.warning(f"FLIGHT MODE: {old_mode.value} -> {self.mode.value}")
+
+    def _update_hover_brake(self, state):
+        """HOVER after a GPS loss holds where the vehicle stops, as PX4's Hold does (W4-06; the
+        W4-08b handoff's choice): while braking the hover point follows the estimated position
+        (with zero velocity), so the controller only damps the speed, and it is captured once the
+        estimated speed is below HOVER_BRAKE_SPEED. Returning to the point of the loss instead
+        means flying back the braking distance (up to 18 m from a 10 m/s cruise) on dead
+        reckoning, and the H-infinity tier, forced at once since T4, swung 2.5 m about it (G1.6).
+        """
+        if not self.hover_braking:
+            return
+        if self.mode != FlightMode.HOVER:
+            self.hover_braking = False
+            return
+        self.hover_position = state['position'].copy()
+        if np.linalg.norm(state['velocity']) < self.HOVER_BRAKE_SPEED:
+            self.hover_braking = False
 
     def _generate_setpoint(self, state, current_time) -> Dict:
         """Generate setpoint based on current mode."""

@@ -87,8 +87,15 @@ class ControllerSwitcher:
             logger.debug(f"Switch blocked by cooldown ({self.switch_cooldown}s)")
             return False
         
-        # Bumpless transfer: capture integral state from outgoing controller before switch
-        outgoing_integral = self.controllers[self.active_controller].get_integral_state()
+        # Bumpless transfer: capture integral state from outgoing controller before switch.
+        # Not on an EMERGENCY switch (W4-06): it comes with a new setpoint (HOVER, LAND,
+        # EMERGENCY), and the MPC's integral state is its last acceleration command, which
+        # carries its push toward the old setpoint. Handed to the H-inf's integral it kept
+        # pushing on: after a GPS loss in a 4.8 m/s cruise the vehicle crept on at 0.65 m/s.
+        if priority is SwitchPriority.EMERGENCY:
+            outgoing_integral = np.zeros(3)
+        else:
+            outgoing_integral = self.controllers[self.active_controller].get_integral_state()
         previous = self.active_controller
 
         # Perform switch
