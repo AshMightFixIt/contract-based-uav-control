@@ -313,7 +313,7 @@ def run_sensor_degradation_demo():
                 event = f"-> {phase}"
             last_phase = phase
 
-        if telemetry['flight_mode'] == 'hover' and wp_idx >= len(waypoints) - 1 and not mission_complete:
+        if sup_status['mission_complete'] and not mission_complete:   # the last waypoint reached (K07)
             event = "MISSION COMPLETE"
             mission_complete = True
             mission_complete_time = t
@@ -343,7 +343,7 @@ def run_sensor_degradation_demo():
     print("=" * 80)
 
     total_time = time_arr[-1]
-    wps_completed = len(waypoints) if mission_complete else max(waypoint_idx_history)
+    wps_completed = controller.supervisor.get_status()['waypoints_reached']   # 0 to N (K07)
     print(f"\nFlight duration: {total_time:.1f} seconds")
     print(f"Waypoints completed: {wps_completed}/{len(waypoints)}")
     print(f"Mission status: {'COMPLETE' if mission_complete else 'INCOMPLETE'}")

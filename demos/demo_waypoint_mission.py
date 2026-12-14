@@ -271,7 +271,7 @@ def run_waypoint_mission():
                 event = f"WP{last_wp_idx+1} REACHED!"
             last_wp_idx = wp_idx
 
-        if telemetry['flight_mode'] == 'hover' and wp_idx >= len(waypoints) - 1 and not mission_complete:
+        if sup_status['mission_complete'] and not mission_complete:   # the last waypoint reached (K07)
             event = "MISSION COMPLETE"
             mission_complete = True
             mission_complete_time = t
@@ -303,7 +303,7 @@ def run_waypoint_mission():
     print("=" * 70)
 
     print(f"\nFlight duration: {time_history[-1]:.1f} seconds")
-    print(f"Waypoints completed: {max(waypoint_idx_history)}/{len(waypoints)}")
+    print(f"Waypoints completed: {controller.supervisor.get_status()['waypoints_reached']}/{len(waypoints)}")
     print(f"Final position: [{drone.position[0]:.2f}, {drone.position[1]:.2f}, {drone.position[2]:.2f}]")
 
     # Controller usage

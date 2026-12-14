@@ -5,29 +5,59 @@ Manages mission-level flight modes and delegates control selection.
 Does NOT compute control — generates setpoints and selects controller.
 Supports three-tier controller selection: PID > MPC > H-inf.
 
-Flight Modes:
+Flight Modes (the phases of a whole flight, W4-06 T1):
+- IDLE: on the ground before take-off (disarmed, or armed and waiting). The core
+  sends thrust 0 and level attitude and runs no tier.
+- TAKEOFF: climb from the ground to the take-off height (command_takeoff), the
+  setpoint ramped at TAKEOFF_SPEED; it ends there once the estimator's bias is
+  learned (bias_learned), then TRACK (a mission is loaded) or HOVER.
 - TRACK: Follow waypoints using position setpoints
 - HOVER: Hold position (e.g. after GPS loss or mission complete)
-- LAND: Controlled descent profile
+- LAND: descent to touchdown (command_land), then LANDED
+- LANDED: on the ground after touchdown; thrust 0, as IDLE
 - EMERGENCY: Immediate stabilization at safe altitude
+
+Without on_ground=True or command_takeoff the supervisor starts in HOVER and a
+mission starts TRACK at once: today's start in the air.
+
+Mission status (get_status, K07): waypoints_reached counts the waypoints
+confirmed reached (0 to N) and mission_complete is True only once the last one
+is; a hover for any other reason (a GPS loss on the way, say) is not complete.
+
+The ground (ground_z) is the estimated z where the take-off starts; without a
+take-off it is the NED origin, as the legacy code assumed. landed is True in
+IDLE and LANDED and during the take-off until the vehicle is LIFTOFF_HEIGHT
+above the ground (the core passes it to the estimator's set_landed once the
+supervisor has used a ground phase, ground_tracking).
 """
 
+import math
+from collections import deque
+
 import numpy as np
-from typing import Dict, Tuple, List
+from typing import Dict, Tuple, List, Optional
 from enum import Enum
 import logging
 
 from ..contracts.envelope import emergency_wind_threshold
+from ..frames import GRAVITY
 from ..interfaces import SwitchPriority
 
 logger = logging.getLogger(__name__)
 
 
 class FlightMode(Enum):
+    IDLE = "idle"
+    TAKEOFF = "takeoff"
     TRACK = "track"
     HOVER = "hover"
     LAND = "land"
+    LANDED = "landed"
     EMERGENCY = "emergency"
+
+
+# The phases on the ground: the core sends thrust 0 and runs no tier
+GROUND_MODES = (FlightMode.IDLE, FlightMode.LANDED)
 
 
 class FlightModeSupervisor:
@@ -41,9 +71,47 @@ class FlightModeSupervisor:
     # After a GPS loss, the hover point is captured once the estimated speed is below this (m/s)
     HOVER_BRAKE_SPEED = 0.3
 
-    def __init__(self, dt: float = 0.02):
+    # Take-off (T1). The setpoint climbs at TAKEOFF_SPEED from the ground to TAKEOFF_ALTITUDE (or
+    # command_takeoff's altitude): at most 2 m/s, where the estimator learns its vertical bias
+    # (W4-08b: VERTICAL_LEARN_SPEED; PX4's MPC_TKO_SPEED is 1.5 m/s), so it learns while climbing.
+    # The take-off ends within TAKEOFF_TOLERANCE of the height, and only once the estimator reports
+    # bias_learned: until then dead reckoning cannot know a hover-thrust error.
+    TAKEOFF_ALTITUDE = 5.0      # m above the ground
+    TAKEOFF_SPEED = 1.0         # m/s
+    TAKEOFF_TOLERANCE = 0.3     # m
+    LIFTOFF_HEIGHT = 0.5        # m above the ground: airborne from here (the estimator's GROUND_CLEARANCE)
+
+    # Landing (T1): the setpoint descends at LAND_SPEED, at LAND_CRAWL_SPEED in the last
+    # LAND_CRAWL_HEIGHT (PX4: MPC_LAND_SPEED, MPC_LAND_CRWL), on to LAND_PUSH_DEPTH below the ground
+    # so the controller keeps the vehicle pressed down at touchdown. Touchdown: within
+    # LAND_DETECT_HEIGHT of the ground and below LAND_DETECT_SPEED vertically for LAND_DETECT_TIME.
+    LAND_SPEED = 0.5            # m/s
+    LAND_CRAWL_HEIGHT = 1.5     # m
+    LAND_CRAWL_SPEED = 0.3      # m/s
+    LAND_PUSH_DEPTH = 0.5       # m below the ground
+    LAND_DETECT_HEIGHT = 0.3    # m
+    LAND_DETECT_SPEED = 0.2     # m/s
+    LAND_DETECT_TIME = 1.0      # s
+
+    # A GPS loss during the take-off before bias_learned (W4-08b handoff): the vertical estimate
+    # cannot know a hover-thrust error yet (20 %: 41-43 m up in 8 s, or the ground in 2.7 s), so the
+    # landing does not use it. It holds the climb thrust and lands open loop: the thrust that held
+    # the climb is measured over the last BLIND_WINDOW with GPS, corrected by the measured vertical
+    # acceleration (thrust * g / (g - a_z), the hover thrust of the vehicle as it really is), then
+    # the vehicle is braked at BLIND_BRAKE_ACCEL to a BLIND_DESCENT_SPEED descent, held with
+    # BLIND_SINK_ACCEL more downward demand (so that a thrust measured a little high still descends),
+    # and LANDED (thrust 0) BLIND_TIME_MARGIN times the predicted touchdown time after the loss.
+    BLIND_WINDOW = 1.0          # s
+    BLIND_BRAKE_ACCEL = 1.0     # m/s^2
+    BLIND_DESCENT_SPEED = 0.5   # m/s
+    BLIND_SINK_ACCEL = 0.1      # m/s^2
+    BLIND_TIME_MARGIN = 1.5
+
+    def __init__(self, dt: float = 0.02, *, on_ground: bool = False):
+        """on_ground: start in IDLE on the ground (command_takeoff to fly); False (default): start
+        in HOVER in the air, as before W4-06."""
         self.dt = dt
-        self.mode = FlightMode.HOVER
+        self.mode = FlightMode.IDLE if on_ground else FlightMode.HOVER
         self.previous_mode = None
 
         # Waypoint tracking
@@ -54,16 +122,45 @@ class FlightModeSupervisor:
         self.waypoint_confirm_count = 0
         self.waypoint_confirm_threshold = 5  # Need 5 consecutive checks within tolerance
         self.last_distance = float('inf')
+        # Mission status (K07): waypoints confirmed reached, and whether the last one is
+        self.waypoints_reached = 0
+        self.mission_complete = False
 
-        # Hover state; hover_braking: after a GPS loss, braking before the hover point is captured
+        # Hover state; hover_braking: after a GPS loss, braking before the hover point is captured;
+        # hover_reason: why the vehicle hovers ('commanded', 'mission_complete', 'gps_loss',
+        # 'takeoff', 'emergency_over'; None outside HOVER and at the legacy start)
         self.hover_position = np.array([0.0, 0.0, -5.0])
         self.hover_yaw = 0.0
         self.hover_braking = False
+        self.hover_reason: Optional[str] = None
+
+        # The ground (T1): its z, whether the supervisor has used a ground phase (then the core feeds
+        # landed to the estimator), and whether the vehicle is on it
+        self.ground_z = 0.0
+        self.ground_tracking = bool(on_ground)
+        self.landed = bool(on_ground)
+
+        # Take-off state
+        self.takeoff_altitude = self.TAKEOFF_ALTITUDE
+        self.takeoff_start: Optional[np.ndarray] = None   # captured at the first TAKEOFF update
+        self.takeoff_setpoint_z = 0.0
+        self.takeoff_target_z = 0.0
+        self.takeoff_yaw = 0.0
+        self.bias_learned = True                          # the estimator's, from update()
 
         # Landing state
-        self.landing_descent_rate = 0.5  # m/s (positive = downward in NED)
+        self.landing_descent_rate = self.LAND_SPEED  # m/s (positive = downward in NED)
         self.landing_start_position = None
         self.landing_start_time = 0.0
+        self.landing_setpoint_z = 0.0
+        self.landing_yaw = 0.0
+        self.touchdown_since: Optional[float] = None
+        self.landed_time: Optional[float] = None
+        # The open-loop landing after a take-off GPS loss (BLIND_*): None, or its profile
+        self.blind_landing: Optional[Dict] = None
+        # (thrust, measured vz) of the last BLIND_WINDOW with GPS (note_thrust)
+        self._thrust_window = deque(maxlen=max(2, int(round(self.BLIND_WINDOW / dt))))
+        self._last_vz: Optional[float] = None
 
         # Emergency state. The wind above which EMERGENCY starts: the planner contract set's
         # emergency_wind_threshold() (15.0 m/s, H-infinity's limit; W4-06, T8), read once
@@ -82,34 +179,73 @@ class FlightModeSupervisor:
 
         logger.info("Flight Mode Supervisor initialized")
 
+    # --- commands -------------------------------------------------------------------------------
+
     def set_waypoints(self, waypoints: List[np.ndarray]):
-        """Load a waypoint mission."""
+        """Load a waypoint mission. In the air it starts at once (TRACK); on the ground (IDLE,
+        TAKEOFF, LANDED) it starts when the take-off ends."""
         self.waypoints = [wp.copy() for wp in waypoints]
         self.current_waypoint_idx = 0
-        self.mode = FlightMode.TRACK
+        self.waypoint_confirm_count = 0
+        self.last_distance = float('inf')
+        self.waypoints_reached = 0
+        self.mission_complete = False
+        if self.mode not in (FlightMode.IDLE, FlightMode.TAKEOFF, FlightMode.LANDED):
+            self._set_mode(FlightMode.TRACK, None)
         logger.info(f"Waypoint mission loaded: {len(waypoints)} waypoints")
 
     def command_hover(self, position: np.ndarray, yaw: float = 0.0):
         """Command hover at a specific position."""
         self.hover_position = position.copy()
         self.hover_yaw = yaw
-        self.mode = FlightMode.HOVER
+        self.hover_braking = False
+        self.hover_reason = 'commanded'
+        self._set_mode(FlightMode.HOVER, None)
+
+    def command_takeoff(self, altitude: Optional[float] = None) -> bool:
+        """Take off from the ground (IDLE or LANDED) to altitude m above it (default
+        TAKEOFF_ALTITUDE). Returns False, and changes nothing, in any other phase."""
+        if self.mode not in (FlightMode.IDLE, FlightMode.LANDED):
+            logger.warning(f"command_takeoff ignored in {self.mode.value}")
+            return False
+        altitude = self.TAKEOFF_ALTITUDE if altitude is None else float(altitude)
+        if not (math.isfinite(altitude) and altitude > 0.0):
+            raise ValueError(f"take-off altitude must be a height > 0 m, got {altitude!r}")
+        self.takeoff_altitude = altitude
+        self.takeoff_start = None
+        self.ground_tracking = True
+        self._set_mode(FlightMode.TAKEOFF, None)
+        return True
 
     def command_land(self):
-        """Initiate controlled landing."""
-        self.mode = FlightMode.LAND
+        """Initiate controlled landing (to touchdown, then LANDED)."""
         self.landing_start_position = None
+        self.blind_landing = None
+        self.touchdown_since = None
+        self.ground_tracking = True
+        self._set_mode(FlightMode.LAND, None)
 
     def command_emergency(self):
         """Trigger emergency mode."""
-        self.mode = FlightMode.EMERGENCY
+        self._set_mode(FlightMode.EMERGENCY, None)
+
+    def note_thrust(self, thrust: float):
+        """The thrust sent this step (after the safety filter); the core calls it every step. Kept
+        with the step's measured vertical speed over the last BLIND_WINDOW while the GPS is good,
+        for the open-loop landing after a take-off GPS loss."""
+        if self.gps_available and self._last_vz is not None and math.isfinite(float(thrust)):
+            self._thrust_window.append((float(thrust), self._last_vz))
+
+    # --- the tick ---------------------------------------------------------------------------------
 
     def update(self,
                state: Dict[str, np.ndarray],
                system_conditions: Dict[str, float],
                recommended_controller: str,
                gps_available: bool,
-               current_time: float) -> Tuple[Dict, str]:
+               current_time: float,
+               *,
+               estimator_status: Optional[Dict] = None) -> Tuple[Dict, str]:
         """
         Main supervisor tick.
 
@@ -119,15 +255,20 @@ class FlightModeSupervisor:
             recommended_controller: Contract-based recommendation ('PID', 'MPC', or 'Hinf')
             gps_available: Whether GPS sensor contract is satisfied
             current_time: Simulation time
+            estimator_status: optional, ContractAwareEKF.get_status() (bias_learned is read)
 
         Returns:
             (setpoint, controller_name)
         """
         self.gps_available = gps_available
+        self._last_vz = float(state['velocity'][2]) if gps_available else None
+        if estimator_status is not None:
+            self.bias_learned = bool(estimator_status.get('bias_learned', True))
 
         # Check automatic mode transitions
         self._check_transitions(state, system_conditions, gps_available, current_time)
         self._update_hover_brake(state)
+        self._update_phase(state, current_time)
 
         # Generate setpoint for current mode
         setpoint = self._generate_setpoint(state, current_time)
@@ -137,14 +278,37 @@ class FlightModeSupervisor:
 
         return setpoint, controller
 
+    def _set_mode(self, mode: FlightMode, current_time: Optional[float]):
+        """Change mode (and log it); current_time restarts the mode cooldown when given."""
+        if mode == self.mode:
+            return
+        old_mode, self.mode = self.mode, mode
+        self.previous_mode = old_mode
+        if mode != FlightMode.HOVER:
+            self.hover_reason = None
+            self.hover_braking = False
+        if current_time is not None:
+            self.last_transition_time = current_time
+        logger.warning(f"FLIGHT MODE: {old_mode.value} -> {mode.value}")
+
+    def _start_hover(self, state, reason: str, braking: bool, current_time: float):
+        self.hover_position = state['position'].copy()
+        self.hover_yaw = state['attitude'][2]
+        self._set_mode(FlightMode.HOVER, current_time)
+        self.hover_reason = reason
+        self.hover_braking = braking
+
     def _check_transitions(self, state, conditions, gps_available, current_time):
         """Automatic mode transitions based on conditions.
 
         Safety transitions happen on the step their condition appears, whatever the mode
         cooldown (W4-06, P1.5, K14): EMERGENCY on a wind above emergency_wind or a disturbance
-        above 5, and HOVER on a GPS loss in TRACK. The others (the recovery from EMERGENCY) wait
-        transition_cooldown after the last transition, as before.
+        above 5, and on a GPS loss HOVER in TRACK and the take-off's reaction (TAKEOFF). The others
+        (the recovery from EMERGENCY) wait transition_cooldown after the last transition, as before.
+        On the ground (IDLE, LANDED) nothing changes by itself.
         """
+        if self.mode in GROUND_MODES:
+            return
         old_mode = self.mode
         wind = conditions.get('wind_speed', 0.0)
         disturbance = conditions.get('disturbance', 0.0)
@@ -152,32 +316,131 @@ class FlightModeSupervisor:
         # EMERGENCY takes priority: only for truly dangerous conditions
         # H-inf handles wind up to 25 m/s in TRACK mode; emergency is for
         # extreme disturbances or loss of controllability
-        if self.mode != FlightMode.EMERGENCY:
+        if self.mode != FlightMode.EMERGENCY and (self.mode != FlightMode.TAKEOFF or not self.landed):
             if wind > self.emergency_wind or disturbance > 5.0:
-                self.mode = FlightMode.EMERGENCY
-                self.emergency_altitude = min(state['position'][2] - 2.0, -5.0)
+                self.emergency_altitude = min(state['position'][2] - 2.0, self.ground_z - 5.0)
                 self.emergency_position = state['position'].copy()
+                self.blind_landing = None
+                self._set_mode(FlightMode.EMERGENCY, current_time)
 
         # GPS loss during TRACK -> HOVER where the vehicle stops (brake, then hold)
         if self.mode == FlightMode.TRACK and not gps_available:
-            self.hover_position = state['position'].copy()
-            self.hover_yaw = state['attitude'][2]
-            self.hover_braking = True
-            self.mode = FlightMode.HOVER
+            self._start_hover(state, 'gps_loss', True, current_time)
+
+        # GPS loss during the take-off (W4-08b handoff: react to the loss itself)
+        if self.mode == FlightMode.TAKEOFF and not gps_available:
+            self._takeoff_gps_loss(state, current_time)
 
         # Recovery from EMERGENCY -> HOVER when conditions improve (after the mode cooldown)
         if (self.mode == old_mode == FlightMode.EMERGENCY
                 and current_time - self.last_transition_time >= self.transition_cooldown):
             rates_norm = np.linalg.norm(state['rates'])
             if wind < 5.0 and disturbance < 3.0 and rates_norm < 0.5:
-                self.hover_position = state['position'].copy()
-                self.hover_yaw = state['attitude'][2]
-                self.mode = FlightMode.HOVER
+                self._start_hover(state, 'emergency_over', False, current_time)
 
-        if self.mode != old_mode:
-            self.previous_mode = old_mode
-            self.last_transition_time = current_time
-            logger.warning(f"FLIGHT MODE: {old_mode.value} -> {self.mode.value}")
+    def _takeoff_gps_loss(self, state, current_time):
+        """A GPS loss during the take-off. Still on the ground: abort (IDLE). Airborne with the
+        bias learned: HOVER, braking, as in TRACK. Airborne before bias_learned: the open-loop
+        landing (BLIND_*): the dead-reckoned height cannot know a hover-thrust error yet, and the
+        flag that says so (position_trusted) can come only 0.42 s before ground contact (W4-08b),
+        so the loss itself is the trigger."""
+        if self.landed:
+            self._set_mode(FlightMode.IDLE, current_time)
+            return
+        if self.bias_learned:
+            self._start_hover(state, 'gps_loss', True, current_time)
+            return
+        self.blind_landing = self._blind_profile(state, current_time)
+        self.landing_start_position = state['position'].copy()
+        self.landing_yaw = state['attitude'][2]
+        self.touchdown_since = None
+        self._set_mode(FlightMode.LAND, current_time)
+        logger.warning(f"Take-off GPS loss before the bias is learned: open-loop landing "
+                       f"(hover thrust measured {self.blind_landing['hover']:.3f})")
+
+    def _blind_profile(self, state, current_time) -> Dict:
+        """The open-loop landing (BLIND_*): the measured hover thrust, and the predicted heights."""
+        g = GRAVITY
+        samples = list(self._thrust_window)
+        v0 = float(state['velocity'][2])
+        if len(samples) >= 2:
+            thrust = float(np.mean([s[0] for s in samples]))
+            accel = (samples[-1][1] - samples[0][1]) / ((len(samples) - 1) * self.dt)
+            v0 = samples[-1][1]
+            hover = thrust * g / max(g - accel, 0.5 * g)
+        else:
+            hover = None
+        h0 = self.ground_z - float(state['position'][2])
+        a_brake, v_d, a_sink = self.BLIND_BRAKE_ACCEL, self.BLIND_DESCENT_SPEED, self.BLIND_SINK_ACCEL
+        t_brake = max((v_d - v0) / a_brake, 0.0)
+        # height left after the brake (NED velocity v0 -> v_d at +a_brake)
+        h_brake = h0 - (v0 * t_brake + 0.5 * a_brake * t_brake ** 2)
+        # then h = h_brake - v_d t - a_sink t^2 / 2 = 0
+        t_rest = (-v_d + math.sqrt(v_d * v_d + 2.0 * a_sink * max(h_brake, 0.0))) / a_sink
+        t_touchdown = t_brake + t_rest
+        return {'start': current_time, 'hover': hover, 'v0': v0, 'h0': h0, 't_brake': t_brake,
+                'touchdown': t_touchdown,
+                'landed_after': max(self.BLIND_TIME_MARGIN * t_touchdown, t_touchdown + 2.0)}
+
+    def _update_phase(self, state, current_time):
+        """The take-off and landing progress: lift-off, the take-off's end, touchdown."""
+        height = self.ground_z - float(state['position'][2])
+        if self.mode == FlightMode.TAKEOFF:
+            if self.takeoff_start is None:              # the first take-off step: the ground is here
+                self.takeoff_start = state['position'].copy()
+                self.ground_z = float(state['position'][2])
+                self.takeoff_setpoint_z = self.ground_z
+                self.takeoff_target_z = self.ground_z - self.takeoff_altitude
+                self.takeoff_yaw = float(state['attitude'][2])
+                height = 0.0
+            if self.landed and height > self.LIFTOFF_HEIGHT:
+                self.landed = False
+            self.takeoff_setpoint_z = max(self.takeoff_setpoint_z - self.TAKEOFF_SPEED * self.dt,
+                                          self.takeoff_target_z)
+            at_height = (self.takeoff_setpoint_z == self.takeoff_target_z
+                         and abs(float(state['position'][2]) - self.takeoff_target_z) <= self.TAKEOFF_TOLERANCE)
+            if at_height and self.bias_learned and not self.landed:
+                if self.waypoints and not self.mission_complete:
+                    self._set_mode(FlightMode.TRACK, current_time)
+                else:
+                    self.hover_position = np.array([self.takeoff_start[0], self.takeoff_start[1],
+                                                    self.takeoff_target_z])
+                    self.hover_yaw = self.takeoff_yaw
+                    self._set_mode(FlightMode.HOVER, current_time)
+                    self.hover_reason = 'takeoff'
+        elif self.mode == FlightMode.LAND:
+            if self.landing_start_position is None:
+                self.landing_start_position = state['position'].copy()
+                self.landing_start_time = current_time
+                self.landing_setpoint_z = float(state['position'][2])
+                self.landing_yaw = float(state['attitude'][2])
+                self.touchdown_since = None
+            if self.blind_landing is not None:
+                if current_time - self.blind_landing['start'] >= self.blind_landing['landed_after']:
+                    self._touchdown(current_time)
+                return
+            if self.landing_setpoint_z < self.ground_z + self.LAND_PUSH_DEPTH:
+                rate = self.LAND_SPEED if self.ground_z - self.landing_setpoint_z > self.LAND_CRAWL_HEIGHT \
+                    else self.LAND_CRAWL_SPEED
+                self.landing_setpoint_z = min(self.landing_setpoint_z + rate * self.dt,
+                                              self.ground_z + self.LAND_PUSH_DEPTH)
+            near = (height <= self.LAND_DETECT_HEIGHT
+                    and abs(float(state['velocity'][2])) <= self.LAND_DETECT_SPEED)
+            if not near:
+                self.touchdown_since = None
+            elif self.touchdown_since is None:
+                self.touchdown_since = current_time
+            elif current_time - self.touchdown_since >= self.LAND_DETECT_TIME - 1e-9:
+                self._touchdown(current_time)
+        elif self.mode != FlightMode.LANDED and self.mode != FlightMode.IDLE:
+            self.landed = False
+
+    def _touchdown(self, current_time):
+        self.landed = True
+        self.landed_time = current_time
+        self.blind_landing = None
+        self._set_mode(FlightMode.LANDED, current_time)
+        logger.info("Touchdown: LANDED")
 
     def _update_hover_brake(self, state):
         """HOVER after a GPS loss holds where the vehicle stops, as PX4's Hold does (W4-06; the
@@ -196,16 +459,23 @@ class FlightModeSupervisor:
         if np.linalg.norm(state['velocity']) < self.HOVER_BRAKE_SPEED:
             self.hover_braking = False
 
+    # --- setpoints ----------------------------------------------------------------------------------
+
     def _generate_setpoint(self, state, current_time) -> Dict:
-        """Generate setpoint based on current mode."""
+        """Generate setpoint for current mode."""
         if self.mode == FlightMode.TRACK:
             return self._setpoint_track(state)
         elif self.mode == FlightMode.HOVER:
             return self._setpoint_hover()
+        elif self.mode == FlightMode.TAKEOFF:
+            return self._setpoint_takeoff(state)
         elif self.mode == FlightMode.LAND:
             return self._setpoint_land(state, current_time)
         elif self.mode == FlightMode.EMERGENCY:
             return self._setpoint_emergency(state)
+        elif self.mode in GROUND_MODES:
+            return {'position': state['position'].copy(), 'velocity': np.zeros(3),
+                    'yaw': state['attitude'][2]}
         return self._setpoint_hover()
 
     def _setpoint_track(self, state) -> Dict:
@@ -233,6 +503,7 @@ class FlightModeSupervisor:
         if self.waypoint_confirm_count >= self.waypoint_confirm_threshold:
             self.waypoint_confirm_count = 0  # Reset for next waypoint
             self.last_distance = float('inf')
+            self.waypoints_reached = self.current_waypoint_idx + 1
 
             if self.current_waypoint_idx < len(self.waypoints) - 1:
                 self.current_waypoint_idx += 1
@@ -241,7 +512,9 @@ class FlightModeSupervisor:
                            f"advancing to WP{self.current_waypoint_idx + 1}")
             else:
                 self.hover_position = target.copy()
-                self.mode = FlightMode.HOVER
+                self.mission_complete = True
+                self._set_mode(FlightMode.HOVER, None)
+                self.hover_reason = 'mission_complete'
                 logger.info("All waypoints reached, switching to HOVER")
                 return self._setpoint_hover()
 
@@ -259,40 +532,58 @@ class FlightModeSupervisor:
             'yaw': self.hover_yaw
         }
 
-    def _setpoint_land(self, state, current_time) -> Dict:
-        """Controlled descent profile.
-
-        NED frame: negative Z = altitude above ground
-        - Start: z = -5.0 (5m above ground)
-        - Descend: z increases toward 0
-        - Stop at: z = -0.5 (0.5m above ground for safety)
-        """
-        if self.landing_start_position is None:
-            self.landing_start_position = state['position'].copy()
-            self.landing_start_time = current_time
-
-        elapsed = current_time - self.landing_start_time
-
-        # In NED, to descend we need Z to become less negative (increase toward 0)
-        # descent_rate is positive, so we ADD it to make Z increase
-        target_z = self.landing_start_position[2] + self.landing_descent_rate * elapsed
-
-        # Clamp to safe landing altitude (0.5m above ground)
-        landing_altitude = -0.5  # Stop at 0.5m above ground
-        target_z = min(target_z, landing_altitude)
-
-        # If we've reached landing altitude, zero out descent velocity
-        descent_vel = self.landing_descent_rate if target_z > landing_altitude else 0.0
-
+    def _setpoint_takeoff(self, state) -> Dict:
+        """Climb straight up from where the take-off started, the setpoint ramped at TAKEOFF_SPEED."""
+        start = self.takeoff_start if self.takeoff_start is not None else state['position']
+        ramping = self.takeoff_setpoint_z > self.takeoff_target_z
         return {
-            'position': np.array([
-                self.landing_start_position[0],
-                self.landing_start_position[1],
-                target_z
-            ]),
-            'velocity': np.array([0.0, 0.0, descent_vel]),
-            'yaw': state['attitude'][2]
+            'position': np.array([start[0], start[1], self.takeoff_setpoint_z]),
+            'velocity': np.array([0.0, 0.0, -self.TAKEOFF_SPEED if ramping else 0.0]),
+            'yaw': self.takeoff_yaw,
         }
+
+    def _setpoint_land(self, state, current_time) -> Dict:
+        """Controlled descent to touchdown (T1).
+
+        NED frame: negative Z = altitude above ground. The setpoint descends from where the
+        landing starts at LAND_SPEED, at LAND_CRAWL_SPEED in the last LAND_CRAWL_HEIGHT above the
+        ground, on to LAND_PUSH_DEPTH below it; touchdown is detected in _update_phase. (It used to
+        stop at z = -0.5, inside the safety filter's 2 m band that held the vehicle at 2 m.)
+        The open-loop landing (blind_landing) adds the thrust to send ('thrust').
+        """
+        start = self.landing_start_position if self.landing_start_position is not None else state['position']
+        if self.blind_landing is not None:
+            return self._setpoint_blind(start, current_time)
+        descending = self.landing_setpoint_z < self.ground_z + self.LAND_PUSH_DEPTH
+        rate = self.LAND_SPEED if self.ground_z - self.landing_setpoint_z > self.LAND_CRAWL_HEIGHT \
+            else self.LAND_CRAWL_SPEED
+        return {
+            'position': np.array([start[0], start[1], self.landing_setpoint_z]),
+            'velocity': np.array([0.0, 0.0, rate if descending else 0.0]),
+            'yaw': self.landing_yaw,
+        }
+
+    def _setpoint_blind(self, start, current_time) -> Dict:
+        """The open-loop landing's setpoint: the horizontal hold, the predicted height and vertical
+        speed, and the thrust (the measured hover thrust times 1 - a / g)."""
+        profile = self.blind_landing
+        t = current_time - profile['start']
+        a_brake, a_sink, v_d = self.BLIND_BRAKE_ACCEL, self.BLIND_SINK_ACCEL, self.BLIND_DESCENT_SPEED
+        if t < profile['t_brake']:
+            accel, vz = a_brake, profile['v0'] + a_brake * t
+            fallen = profile['v0'] * t + 0.5 * a_brake * t * t
+        else:
+            tb, s = profile['t_brake'], t - profile['t_brake']
+            accel, vz = a_sink, v_d + a_sink * s
+            fallen = profile['v0'] * tb + 0.5 * a_brake * tb * tb + v_d * s + 0.5 * a_sink * s * s
+        setpoint = {
+            'position': np.array([start[0], start[1], min(self.ground_z - profile['h0'] + fallen, self.ground_z)]),
+            'velocity': np.array([0.0, 0.0, vz]),
+            'yaw': self.landing_yaw,
+        }
+        if profile['hover'] is not None:
+            setpoint['thrust'] = profile['hover'] * (1.0 - accel / GRAVITY)
+        return setpoint
 
     def _setpoint_emergency(self, state) -> Dict:
         """Hold captured position at safe altitude, level attitude, zero velocity."""
@@ -328,15 +619,27 @@ class FlightModeSupervisor:
     def get_mode(self) -> FlightMode:
         return self.mode
 
+    def on_the_ground(self) -> bool:
+        """True in IDLE and LANDED: the core then sends thrust 0 and runs no tier."""
+        return self.mode in GROUND_MODES
+
     def get_current_setpoint(self, state: Dict[str, np.ndarray], current_time: float) -> Dict:
         """Get the current setpoint without running transitions."""
         return self._generate_setpoint(state, current_time)
 
     def get_status(self) -> Dict:
+        """mode, waypoint_idx (the waypoint aimed at, 0 to N - 1), waypoint_count (N),
+        gps_available; W4-06 (T1, K07): waypoints_reached (0 to N, confirmed reached),
+        mission_complete (the last one is), hover_reason, landed, ground_z."""
         return {
             'mode': self.mode.value,
             'waypoint_idx': self.current_waypoint_idx,
             'waypoint_count': len(self.waypoints),
+            'waypoints_reached': self.waypoints_reached,
+            'mission_complete': self.mission_complete,
+            'hover_reason': self.hover_reason if self.mode == FlightMode.HOVER else None,
+            'landed': self.landed,
+            'ground_z': self.ground_z,
             'gps_available': self.gps_available
         }
 
@@ -378,11 +681,12 @@ if __name__ == "__main__":
     setpoint, ctrl = supervisor.update(state, conditions, recommended_controller='PID', gps_available=False, current_time=4.0)
     print(f"  Mode: {supervisor.get_mode().value}, Controller: {ctrl}")
     print(f"  Hover position: {setpoint['position']}")
+    print(f"  Status: {supervisor.get_status()}")
 
     # Test 4: Severe wind -> EMERGENCY
     print("\n[TEST 4] Severe wind -> EMERGENCY (H-inf forced)")
     supervisor.mode = FlightMode.TRACK
-    conditions = {'wind_speed': 9.0, 'disturbance': 6.0}
+    conditions = {'wind_speed': 16.0, 'disturbance': 6.0}
     setpoint, ctrl = supervisor.update(state, conditions, recommended_controller='Hinf', gps_available=True, current_time=6.0)
     print(f"  Mode: {supervisor.get_mode().value}, Controller: {ctrl}")
 
@@ -399,6 +703,15 @@ if __name__ == "__main__":
     setpoint, ctrl = supervisor.update(state, conditions, recommended_controller='PID', gps_available=True, current_time=10.0)
     print(f"  Mode: {supervisor.get_mode().value}, Controller: {ctrl}")
     print(f"  Landing setpoint: {setpoint['position']}")
+
+    # Test 7: Ground start and take-off
+    print("\n[TEST 7] Ground start, take-off")
+    supervisor = FlightModeSupervisor(on_ground=True)
+    ground = dict(state, position=np.zeros(3), rates=np.zeros(3))
+    print(f"  Mode: {supervisor.get_mode().value}, landed: {supervisor.landed}")
+    supervisor.command_takeoff(5.0)
+    setpoint, ctrl = supervisor.update(ground, conditions, recommended_controller='PID', gps_available=True, current_time=0.0)
+    print(f"  Mode: {supervisor.get_mode().value}, setpoint: {setpoint['position']}")
 
     print("\n" + "=" * 60)
     print("Flight Mode Supervisor Test Complete")

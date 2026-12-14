@@ -223,7 +223,7 @@ def run_scenario(mode: str):
         else:
             targets.append(WAYPOINTS[-1].copy())
 
-        if telemetry['flight_mode'] == 'hover' and wp_idx >= len(WAYPOINTS) - 1 and not mission_complete:
+        if sup_status['mission_complete'] and not mission_complete:   # the last waypoint reached (K07)
             mission_complete = True
             mission_complete_time = t
 
@@ -250,6 +250,7 @@ def run_scenario(mode: str):
         'imu_health': np.array(imu_health_hist),
         'mission_complete': mission_complete,
         'mission_complete_time': mission_complete_time,
+        'waypoints_reached': controller.supervisor.get_status()['waypoints_reached'],
     }
 
 
@@ -286,8 +287,7 @@ def compute_metrics(data):
     control_effort = np.sum(np.abs(thrusts - 0.5) + np.linalg.norm(torques, axis=1)) * DT
     tilt_angles = np.sqrt(att[:, 0]**2 + att[:, 1]**2)
 
-    max_wp = max(wp_idx)
-    waypoints_completed = min(max_wp, len(WAYPOINTS))
+    waypoints_completed = data['waypoints_reached']   # the supervisor's count, 0 to N (K07)
     if data['mission_complete'] and data['mission_complete_time'] is not None:
         mission_time = data['mission_complete_time']
     else:

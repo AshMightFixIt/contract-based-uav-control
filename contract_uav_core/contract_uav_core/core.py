@@ -120,7 +120,7 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
     def __init__(self, dt: float = 0.02, use_horizon_planner: bool = True,
                  flight_log_len: Optional[int] = None, *,
                  airframe=None, hover_thrust: Optional[float] = None,
-                 gust_limit: Optional[float] = None):
+                 gust_limit: Optional[float] = None, on_ground: bool = False):
         """
         airframe (W4-06, T6): None (default: hover thrust 0.5, thrust limits [0, 1], as before),
             a packaged airframe's name ('x500_sitl', 'dexi') or a config.airframe.Airframe. It goes
@@ -136,6 +136,8 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
             For the x500 in PX4 SITL: 0.60 is PX4's MPC_THR_HOVER, a SITL run measured 0.728.
         gust_limit: the estimator's unseen-gust limit in m/s (ContractAwareEKF gust_limit;
             None: its default, 6 m/s). Set it from the airframe and site.
+        on_ground (T1): start on the ground in IDLE (thrust 0; command_takeoff to fly). False
+            (default): start in the air, as before.
         """
         self.dt = dt
         self.time = 0.0
@@ -184,7 +186,8 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
 
         # Flight mode supervisor
         logger.info("Initializing Flight Mode Supervisor...")
-        self.supervisor = FlightModeSupervisor(dt)
+        self.supervisor = FlightModeSupervisor(dt, on_ground=on_ground)
+        self._last_mode = self.supervisor.get_mode()
 
         # CBF safety filter
         logger.info("Initializing CBF Safety Filter...")
@@ -303,6 +306,11 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
             self.last_wind_sensor = None
 
         # 2. State estimation (predict + update), told the measured wind (W4-08b round 2, SF-3)
+        # and, once the flight phases know the ground (T1), whether the vehicle is on it
+        # (W4-08b round 2: PX4's vehicle_land_detected.landed); before that the estimator's
+        # heuristic stands, which takes the NED origin for the ground
+        if self.supervisor.ground_tracking:
+            self.ekf.set_landed(self.supervisor.landed)
         self.ekf.set_wind(raw_sensors.get('wind'))
         self.ekf.predict(dt_predict)  # Propagate state forward (self.dt when t is None), with the last step's command (10b)
         state, estimation_ok = self.ekf.update(measurements, raw_sensors, self.time)
@@ -325,7 +333,8 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         planner_emergency = False
         planner_controller = None
 
-        if self.use_horizon_planner and self.horizon_planner:
+        on_the_ground = self.supervisor.on_the_ground()
+        if self.use_horizon_planner and self.horizon_planner and not on_the_ground:
             # Build environment state for planner
             env = {
                 'wind_speed': system_conditions['wind_speed'],
@@ -354,8 +363,16 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
 
         # 8. Supervisor: get setpoint + controller choice
         setpoint, controller_name = self.supervisor.update(
-            state_dict, system_conditions, recommended, gps_ok, self.time
+            state_dict, system_conditions, recommended, gps_ok, self.time,
+            estimator_status=self.ekf.get_status()
         )
+        mode = self.supervisor.get_mode()
+        on_the_ground = self.supervisor.on_the_ground()
+        if mode == FlightMode.TAKEOFF and self._last_mode != FlightMode.TAKEOFF:
+            # a take-off starts the tiers afresh (nothing wound up on the ground, A-F10)
+            for tier in self.controller_switcher.controllers.values():
+                tier.reset()
+        self._last_mode = mode
 
         # 8. Switch controller if needed. The supervisor's forced H-inf and the planner's
         # emergency switch at EMERGENCY priority, which skips the switcher's cooldown (W4-06,
@@ -364,7 +381,7 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         if planner_emergency and controller_name == 'Hinf':
             priority = SwitchPriority.EMERGENCY
         current_controller = self.controller_switcher.get_active_controller()
-        if controller_name != current_controller:
+        if controller_name != current_controller and not on_the_ground:
             switched = self.controller_switcher.switch_to(
                 controller_name, self.time,
                 f"Supervisor: {self.supervisor.get_mode().value} mode",
@@ -373,23 +390,36 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
             if switched:
                 logger.warning(f"Switched from {current_controller} to {controller_name}")
 
-        # 9. Compute nominal control
-        nominal_control = self.controller_switcher.compute_control(state_dict, setpoint)
+        # 9. Compute nominal control. On the ground (IDLE, LANDED; T1) no tier runs: thrust 0,
+        # level, the current heading. The open-loop landing after a take-off GPS loss gives the
+        # thrust itself (setpoint 'thrust').
+        if on_the_ground:
+            nominal_control = self._idle_command(state_dict)
+        else:
+            nominal_control = self.controller_switcher.compute_control(state_dict, setpoint)
+            if 'thrust' in setpoint:
+                nominal_control['thrust'] = float(setpoint['thrust'])
 
-        # 10. CBF safety filter, told the flight phase (T5: no altitude floor near the ground)
-        self.cbf_filter.set_flight_phase(self.supervisor.get_mode().value)
+        # 10. CBF safety filter, told the flight phase and the ground (T5: no altitude floor near it)
+        self.cbf_filter.set_flight_phase(mode.value)
+        self.cbf_filter.set_ground_z(self.supervisor.ground_z)
         control, cbf_intervened = self.cbf_filter.filter_control(
             state_dict, nominal_control, self.time
         )
+        self.supervisor.note_thrust(control['thrust'])
 
         # 10b. The command just sent, as the acceleration it produces, for the EKF's next
         # predict (W4-08b; estimation/command.py): after the CBF filter, with the hover
         # and maximum thrust of the tier that made it; a change of that hover thrust shifts the
         # learned vertical bias with it (round 2, H-3)
+        # On the ground (T1) no command is fed: the estimator learns nothing from thrust 0 there
         tier = self.controller_switcher.controllers[self.controller_switcher.get_active_controller()]
         self.ekf.set_hover_thrust(tier.hover_thrust)
-        self.ekf.set_command(commanded_acceleration(control, state_dict['attitude'], imu_ok,
-                                                    tier.hover_thrust, tier.max_thrust))
+        if on_the_ground:
+            self.ekf.set_command(None)
+        else:
+            self.ekf.set_command(commanded_acceleration(control, state_dict['attitude'], imu_ok,
+                                                        tier.hover_thrust, tier.max_thrust))
 
         # 11.-14. Runtime monitors, contract monitoring and the flight log (telemetry.py)
         active_controller, flight_mode = self._record_step(
@@ -440,6 +470,13 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
             self.time += self.dt
         return control, telemetry
 
+    @staticmethod
+    def _idle_command(state: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+        """The command on the ground (IDLE, LANDED): thrust 0, level, the current heading."""
+        return {'thrust': 0.0, 'torques': np.zeros(3),
+                'desired_attitude': np.array([0.0, 0.0, float(state['attitude'][2])]),
+                'desired_rates': np.zeros(3)}
+
     def _planner_target(self, position: np.ndarray, target: np.ndarray) -> np.ndarray:
         """The target the core shows the horizon planner: the setpoint, moved toward the vehicle so
         that it is at most PLANNER_TARGET_RANGE away (same direction)."""
@@ -475,8 +512,13 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         self.supervisor.command_hover(position, yaw)
 
     def command_land(self):
-        """Initiate controlled landing."""
+        """Initiate controlled landing: down to touchdown, then LANDED (thrust 0)."""
         self.supervisor.command_land()
+
+    def command_takeoff(self, altitude: Optional[float] = None) -> bool:
+        """Take off from the ground (IDLE or LANDED) to `altitude` m (default 5 m) above it; then
+        the loaded mission (TRACK), or HOVER there. False in any other phase."""
+        return self.supervisor.command_takeoff(altitude)
 
     def command_emergency(self):
         """Trigger emergency mode."""
