@@ -120,7 +120,8 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
     def __init__(self, dt: float = 0.02, use_horizon_planner: bool = True,
                  flight_log_len: Optional[int] = None, *,
                  airframe=None, hover_thrust: Optional[float] = None,
-                 gust_limit: Optional[float] = None, on_ground: bool = False):
+                 gust_limit: Optional[float] = None, on_ground: bool = False,
+                 estimator_mode: str = 'fusion'):
         """
         airframe (W4-06, T6): None (default: hover thrust 0.5, thrust limits [0, 1], as before),
             a packaged airframe's name ('x500_sitl', 'dexi') or a config.airframe.Airframe. It goes
@@ -138,6 +139,11 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
             None: its default, 6 m/s). Set it from the airframe and site.
         on_ground (T1): start on the ground in IDLE (thrust 0; command_takeoff to fly). False
             (default): start in the air, as before.
+        estimator_mode (T7): ContractAwareEKF's mode, 'fusion' (default: fuse GPS and IMU) or
+            'passthrough' (PX4's own estimate, as the ROS node gets it).
+        An untrusted position (the estimator's position_trusted) counts as a GPS loss for the
+        supervisor and the switching policy (T7): HOVER with H-inf at EMERGENCY priority, and the
+        T2 time limit.
         """
         self.dt = dt
         self.time = 0.0
@@ -178,7 +184,7 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         speed_limit = airframe_speed_limit(self.airframe)
         if speed_limit is not None:
             ekf_options['no_gps_speed_limit'] = speed_limit
-        self.ekf = ContractAwareEKF(self.contract_monitor, **ekf_options)
+        self.ekf = ContractAwareEKF(self.contract_monitor, mode=estimator_mode, **ekf_options)
 
         # Controller switcher (PID + MPC + H-inf), with the airframe's thrust model (T6)
         logger.info("Initializing Controller Switcher...")
@@ -316,8 +322,10 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         state, estimation_ok = self.ekf.update(measurements, raw_sensors, self.time)
         state_dict = self.ekf.get_state()
 
-        # 3. GPS availability from sensor contracts
+        # 3. GPS availability from sensor contracts; an untrusted position counts as no GPS for
+        # the switching policy (T7; the supervisor reads position_trusted from the status itself)
         gps_ok, imu_ok = self.ekf.check_sensor_contracts(self.time)
+        position_ok = gps_ok and self.ekf.position_trusted
 
         # 4. Get current setpoint for condition estimation (before supervisor update)
         current_setpoint = self.supervisor.get_current_setpoint(state_dict, self.time)
@@ -358,7 +366,7 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
 
         # 7. Multi-factor contract-based switching: PID > MPC > H-inf (switching_policy.py)
         recommended = self._recommend_controller(
-            system_conditions, gps_ok, imu_ok, planner_emergency, planner_controller
+            system_conditions, position_ok, imu_ok, planner_emergency, planner_controller
         )
 
         # 8. Supervisor: get setpoint + controller choice

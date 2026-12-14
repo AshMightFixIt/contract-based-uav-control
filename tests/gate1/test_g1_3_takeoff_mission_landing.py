@@ -158,6 +158,12 @@ def test_g1_3_landing_touches_down_slowly_then_idles(flight):
     assert flight.rows[-1][7]['landed'] and flight.rows[-1][1] == 'landed'
 
 
+def test_g1_3_the_position_stays_trusted_with_gps(flight):
+    """G1.3 (T7): with the GPS good the estimator never calls the position untrusted on this flight
+    (which the supervisor would treat as a GPS loss)."""
+    assert all(r[6]['position_trusted'] for r in flight.rows)
+
+
 def test_g1_3_takeoff_from_a_roof():
     """G1.3 (W4-08b round 2): the same flight from a ground 3 m above the NED origin. The estimator
     is told it is landed until lift-off, so nothing is learned on the roof (the bias at the

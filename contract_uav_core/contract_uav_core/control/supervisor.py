@@ -78,6 +78,8 @@ class FlightModeSupervisor:
 
     # After a GPS loss, the hover point is captured once the estimated speed is below this (m/s)
     HOVER_BRAKE_SPEED = 0.3
+    # The hover reasons of a lost position: the GPS, or an untrusted estimate (T7); both resume (T2)
+    POSITION_LOSS_REASONS = ('gps_loss', 'position_untrusted')
 
     # Take-off (T1). The setpoint climbs at TAKEOFF_SPEED from the ground to TAKEOFF_ALTITUDE (or
     # command_takeoff's altitude): at most 2 m/s, where the estimator learns its vertical bias
@@ -150,7 +152,7 @@ class FlightModeSupervisor:
 
         # Hover state; hover_braking: after a GPS loss, braking before the hover point is captured;
         # hover_reason: why the vehicle hovers ('commanded', 'mission_complete', 'gps_loss',
-        # 'takeoff', 'emergency_over'; None outside HOVER and at the legacy start)
+        # 'position_untrusted', 'takeoff', 'emergency_over'; None outside HOVER and at the legacy start)
         self.hover_position = np.array([0.0, 0.0, -5.0])
         self.hover_yaw = 0.0
         self.hover_braking = False
@@ -329,7 +331,7 @@ class FlightModeSupervisor:
         logger.warning(f"FLIGHT MODE: {old_mode.value} -> {mode.value}")
 
     def _start_hover(self, state, reason: str, braking: bool, current_time: float):
-        if reason == 'gps_loss':
+        if reason in self.POSITION_LOSS_REASONS:
             self.resume_mode = self.mode if self.mode in (FlightMode.TRACK, FlightMode.TAKEOFF) else None
             self.position_good_since = None
         self.hover_position = state['position'].copy()
@@ -363,12 +365,16 @@ class FlightModeSupervisor:
                 self.blind_landing = None
                 self._set_mode(FlightMode.EMERGENCY, current_time)
 
-        # GPS loss during TRACK -> HOVER where the vehicle stops (brake, then hold)
-        if self.mode == FlightMode.TRACK and not gps_available:
-            self._start_hover(state, 'gps_loss', True, current_time)
+        # GPS loss (or an untrusted position, T7) during TRACK -> HOVER where the vehicle stops
+        # (brake, then hold)
+        position_ok = gps_available and self.position_trusted
+        if self.mode == FlightMode.TRACK and not position_ok:
+            self._start_hover(state, 'gps_loss' if not gps_available else 'position_untrusted',
+                              True, current_time)
 
-        # GPS loss during the take-off (W4-08b handoff: react to the loss itself)
-        if self.mode == FlightMode.TAKEOFF and not gps_available:
+        # GPS loss during the take-off (W4-08b handoff: react to the loss itself; an untrusted
+        # position alike)
+        if self.mode == FlightMode.TAKEOFF and not position_ok:
             self._takeoff_gps_loss(state, current_time)
 
         if self.mode == FlightMode.HOVER:
@@ -394,7 +400,7 @@ class FlightModeSupervisor:
             self.command_land()
             self.last_transition_time = current_time
             return
-        if self.hover_reason != 'gps_loss':
+        if self.hover_reason not in self.POSITION_LOSS_REASONS:
             return
         if not (gps_available and self.position_trusted):
             self.position_good_since = None
@@ -749,7 +755,7 @@ class FlightModeSupervisor:
 
         Mode overrides:
         - EMERGENCY / LAND -> always H-inf
-        - HOVER without GPS -> H-inf
+        - HOVER without GPS, or with an untrusted position (T7) -> H-inf
         Otherwise, use the contract-recommended controller.
 
         Sets selection_priority: SwitchPriority.EMERGENCY for an override (the core then
@@ -757,7 +763,7 @@ class FlightModeSupervisor:
         recommendation.
         """
         forced = (self.mode in (FlightMode.EMERGENCY, FlightMode.LAND)
-                  or (self.mode == FlightMode.HOVER and not self.gps_available))
+                  or (self.mode == FlightMode.HOVER and not (self.gps_available and self.position_trusted)))
         self.selection_priority = SwitchPriority.EMERGENCY if forced else SwitchPriority.NORMAL
         return 'Hinf' if forced else recommended
 
