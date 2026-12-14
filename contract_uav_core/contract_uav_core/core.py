@@ -376,7 +376,8 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         # 9. Compute nominal control
         nominal_control = self.controller_switcher.compute_control(state_dict, setpoint)
 
-        # 10. CBF safety filter
+        # 10. CBF safety filter, told the flight phase (T5: no altitude floor near the ground)
+        self.cbf_filter.set_flight_phase(self.supervisor.get_mode().value)
         control, cbf_intervened = self.cbf_filter.filter_control(
             state_dict, nominal_control, self.time
         )
