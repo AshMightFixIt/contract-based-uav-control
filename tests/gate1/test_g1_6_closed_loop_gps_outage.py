@@ -456,6 +456,15 @@ def test_g1_6_takeoff_with_a_hover_thrust_error_is_honest_and_flagged(plant, cor
     assert len(ground) == 0 or lost[ground[0]] > flagged
     assert run.status[flagged]['outage_time'][2] > 1.0
     run.assert_honest()
+    # Round 3 (R2-SF-2): with GPS back the height is measured, so PX4-style epv no longer counts, but
+    # the published height's own glide offset does, as eph counts the horizontal one: after the
+    # return the position is trusted exactly while the vertical glide offset is within 3.5 m and eph
+    # within 5 m (plant 0.728 / tiers 0.6: the return glides 4.9 m, 34 steps untrusted, as at 883c9cd)
+    from contract_uav_core.estimation.ekf import ContractAwareEKF
+    after = [run.status[k] for k in range(run.back, len(run.t))]
+    assert [s['position_trusted'] for s in after] == [
+        abs(s['glide_offset'][2]) <= ContractAwareEKF.POSITION_UNTRUSTED_EPV
+        and s['eph'] <= ContractAwareEKF.POSITION_UNTRUSTED_EPH for s in after]
 
 
 def test_g1_6_takeoff_from_a_roof_with_the_ground_input():
