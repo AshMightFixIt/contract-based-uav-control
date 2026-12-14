@@ -50,6 +50,16 @@ dict. The keys the estimator reads (W4-08 added the optional ones marked *):
 - 'imu': dict
     attitude: shape (3,), [roll, pitch, yaw], rad. rates: shape (3,), rad/s.
     valid: bool. calibrated: bool. temperature: float, degrees C.
+- * 'wind': dict, optional (W4-08b). The core passes it to
+    ContractAwareEKF.set_wind every step. speed: m/s. direction: rad, the way the
+    air moves, atan2(east, north), as the benchmarks write it (absent: 0).
+    Absent, as the ROS node sends it today, it means no wind measurement: without
+    GPS velocity the estimator then allows an unseen wind change of up to its gust
+    limit (ContractAwareEKF.set_gust_limit, 6 m/s by default).
+In mode='passthrough' a False z_valid (or valid) also means that the height is
+the estimator's own: position_trusted then tests its epv (3.5 m). A valid
+height does not make the position untrusted, whatever epv PX4 reports (an eph
+above 5 m still does).
 A missing 'gps' or 'imu' dict counts as invalid, a non-finite component is not
 fused, and a False flag means "do not use": the estimator then fuses nothing
 for that component (before W4-08 a missing measurement was fused as zeros).
