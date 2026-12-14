@@ -5,11 +5,44 @@ Integrates with hierarchical contract system for runtime assurance
 Based on CBF theory: ensures system stays within safe set S
 
 RuntimeMonitor, which was also in this module, is in safety/runtime_monitor.py.
+
+W4-06 (T5; A-R3, K06 behaviour): the filter acts only through what PX4 and the
+plants receive, the attitude setpoint and the collective thrust, and it knows
+the flight phase and the airframe's thrust model:
+- Altitude: rules on the NED vertical acceleration demand, turned into thrust
+  with the airframe's hover thrust and limits (frames.accel_to_thrust), never
+  above its maximum thrust. A second-order barrier keeps the vehicle above the
+  floor (altitude_max, 2 m above the ground) and below the ceiling
+  (altitude_min, 50 m): a_z <= lambda^2 h - 2 lambda v_z with h the height above
+  the floor, and the mirror rule for the ceiling. It used to set fixed thrusts
+  (0.95 below 0.5 m, +0.1 to +0.4 below 2 m), which assumed hover 0.5 and asked
+  more than the DEXI's maximum of 0.5.
+- The floor rule is off in the phases where the vehicle is meant to be near the
+  ground: 'idle' and 'landed' (on the ground), 'takeoff' (it climbs through
+  the band) and 'land' (it descends to touchdown). There it commanded climb
+  thrust on the ground (0.95) and stopped every landing at 2 m. The ground is
+  ground_z (set_ground_z; the supervisor's ground, default the NED origin).
+- Speed: above velocity_max the vertical demand may not add to the vertical
+  speed, and the attitude is levelled (no horizontal acceleration). It used to
+  cap the thrust at 0.5, below the x500's hover, so the vehicle sank.
+- Tilt: the commanded tilt sqrt(roll^2 + pitch^2) is limited to tilt_max with
+  its direction kept, and a measured tilt beyond tilt_max commands level. It
+  used to halve the torques, which no plant and not PX4 receive.
+- Spin (body rates): there is no rule. The attitude-and-thrust interface has no
+  rate command (PX4 limits the rates itself, MC_ROLLRATE_MAX and so on), so the
+  old rule, which replaced the torques, had no effect; the rates barrier is
+  still evaluated and reported (evaluate_safety).
+The torques in the control dict are passed through unchanged. A real
+optimisation (K15) is later.
 """
+
+import math
 
 import numpy as np
 from typing import Dict, Tuple, Optional
 import logging
+
+from ..frames import DEFAULT_HOVER_THRUST, GRAVITY, accel_to_thrust
 
 logger = logging.getLogger(__name__)
 
@@ -17,51 +50,85 @@ logger = logging.getLogger(__name__)
 class CBFSafetyFilter:
     """
     Control Barrier Function safety filter for UAV
-    
+
     Safety constraints:
-    1. Altitude bounds: z ∈ [-50, -2] (2m to 50m above ground)
+    1. Altitude bounds: z ∈ [-50, -2] (2m to 50m above ground), floor off near the ground's phases
     2. Velocity limits: ||v|| ≤ 15 m/s
     3. Tilt limits: |roll|, |pitch| ≤ 30°
-    4. Rate limits: |p|, |q|, |r| ≤ 3 rad/s
-    
+    4. Rate limits: |p|, |q|, |r| ≤ 3 rad/s (evaluated and reported only)
+
     CBF formulation:
     h(x) ≥ 0  → x is safe
-    �ḣ(x) + α·h(x) ≥ 0  → x remains safe
-    
+    ḣ(x) + α·h(x) ≥ 0  → x remains safe (second order for the altitude:
+    ḧ + 2λ ḣ + λ² h ≥ 0, ḧ set by the thrust)
+
     If nominal control violates CBF, filter finds minimal modification
     """
-    
-    def __init__(self):
-        # Safety bounds
-        self.altitude_min = -50.0  # meters (NED frame, so negative)
-        self.altitude_max = -2.0   # meters
+
+    # Flight phases (FlightMode values) in which the vehicle is meant to be at or near the
+    # ground: the altitude floor does not apply (W4-06, T5)
+    GROUND_PHASES = frozenset({'idle', 'takeoff', 'land', 'landed'})
+
+    def __init__(self, airframe=None):
+        """airframe: optional; anything with hover_thrust, min_thrust and max_thrust (a
+        config.airframe.Airframe; W4-06, T6). None: hover 0.5, thrust limits [0, 1]."""
+        # Collective thrust model, as the tiers have it (control/base.py)
+        if airframe is None:
+            self.hover_thrust, self.min_thrust, self.max_thrust = DEFAULT_HOVER_THRUST, 0.0, 1.0
+        else:
+            self.hover_thrust = float(airframe.hover_thrust)
+            self.min_thrust = float(airframe.min_thrust)
+            self.max_thrust = float(airframe.max_thrust)
+
+        # Safety bounds (NED; the altitude bounds are relative to ground_z)
+        self.altitude_min = -50.0  # meters (NED frame, so negative): the ceiling
+        self.altitude_max = -2.0   # meters: the floor
         self.velocity_max = 15.0   # m/s
         self.tilt_max = 0.524      # radians (30°)
         self.rate_max = 3.0        # rad/s
-        
+
         # CBF class-K function parameter (aggressiveness)
         self.alpha = 1.0
-        
+        # Second-order altitude barrier: rate lambda (1/s), so a_z <= lambda^2 h - 2 lambda v_z
+        # (critically damped approach to the bound)
+        self.altitude_rate = 1.0
+
         # Safety margin (buffer from hard limits)
         self.margin = 0.1
-        
+
+        # The flight phase (a FlightMode value, set_flight_phase; None: airborne, as before W4-06)
+        # and the ground's z (set_ground_z)
+        self.phase: Optional[str] = None
+        self.ground_z = 0.0
+
         # Intervention tracking
         self.intervention_count = 0
         self.last_intervention_time = 0.0
-        
+        self.last_rules: Tuple[str, ...] = ()
+
         logger.info("CBF Safety Filter initialized")
         logger.info(f"  Altitude: [{self.altitude_min:.1f}, {self.altitude_max:.1f}] m")
         logger.info(f"  Velocity: ≤{self.velocity_max:.1f} m/s")
         logger.info(f"  Tilt: ≤{np.degrees(self.tilt_max):.1f}°")
-    
+
+    def set_flight_phase(self, phase: Optional[str]):
+        """The supervisor's flight phase (FlightMode value: 'idle', 'takeoff', 'track', 'hover',
+        'land', 'landed', 'emergency'), or None (airborne). The core sets it every step."""
+        self.phase = None if phase is None else str(phase)
+
+    def set_ground_z(self, ground_z: float):
+        """The ground's NED z (m): the altitude bounds are heights above it."""
+        self.ground_z = float(ground_z)
+
     def barrier_altitude(self, z: float) -> float:
         """
         Altitude barrier function
-        h(z) = (z - z_min)(z_max - z)
+        h(z) = (z - z_min)(z_max - z), z relative to the ground
         Safe when h(z) > 0
         """
+        z = z - self.ground_z
         return (z - self.altitude_min) * (self.altitude_max - z)
-    
+
     def barrier_velocity(self, velocity: np.ndarray) -> float:
         """
         Velocity barrier function
@@ -70,7 +137,7 @@ class CBFSafetyFilter:
         """
         v_norm_sq = np.dot(velocity, velocity)
         return self.velocity_max**2 - v_norm_sq
-    
+
     def barrier_tilt(self, roll: float, pitch: float) -> float:
         """
         Tilt barrier function
@@ -78,7 +145,7 @@ class CBFSafetyFilter:
         Safe when h > 0
         """
         return self.tilt_max**2 - (roll**2 + pitch**2)
-    
+
     def barrier_rates(self, rates: np.ndarray) -> float:
         """
         Angular rate barrier function
@@ -87,7 +154,7 @@ class CBFSafetyFilter:
         """
         rate_norm_sq = np.dot(rates, rates)
         return self.rate_max**2 - rate_norm_sq
-    
+
     def evaluate_safety(self, state: Dict[str, np.ndarray]) -> Tuple[bool, Dict[str, float]]:
         """
         Evaluate all barrier functions
@@ -97,113 +164,122 @@ class CBFSafetyFilter:
         velocity = state['velocity']
         attitude = state['attitude']
         rates = state['rates']
-        
+
         barriers = {
             'altitude': self.barrier_altitude(position[2]),
             'velocity': self.barrier_velocity(velocity),
             'tilt': self.barrier_tilt(attitude[0], attitude[1]),
             'rates': self.barrier_rates(rates)
         }
-        
+
         # Safe if ALL barriers are positive
         is_safe = all(h > 0 for h in barriers.values())
-        
+
         return is_safe, barriers
-    
-    def filter_control(self, 
+
+    def filter_control(self,
                       state: Dict[str, np.ndarray],
                       nominal_control: Dict[str, float],
                       timestamp: float) -> Tuple[Dict[str, float], bool]:
         """
         Apply CBF safety filter to nominal control
-        
-        Returns: (safe_control, intervention_occurred)
+
+        Returns: (safe_control, intervention_occurred). The intervention flag is True when a
+        rule changed the thrust or the attitude setpoint (last_rules names them).
         """
-        # Evaluate current safety
-        is_safe, barriers = self.evaluate_safety(state)
-        
-        if is_safe and all(h > self.margin for h in barriers.values()):
-            # Comfortably safe - pass through nominal control
+        safe_control, rules = self.compute_safe_control(state, nominal_control)
+        self.last_rules = rules
+        if not rules:
             return nominal_control, False
-        
-        # Need intervention!
-        logger.warning(f"CBF INTERVENTION at t={timestamp:.2f}s")
-        logger.warning(f"  Barriers: {barriers}")
-        
+
+        logger.warning(f"CBF INTERVENTION at t={timestamp:.2f}s: {', '.join(rules)}")
         self.intervention_count += 1
         self.last_intervention_time = timestamp
-        
-        # Apply safety modifications
-        safe_control = self.compute_safe_control(state, nominal_control, barriers)
-        
         return safe_control, True
-    
+
+    def floor_applies(self) -> bool:
+        """The altitude floor applies in every phase except GROUND_PHASES."""
+        return self.phase not in self.GROUND_PHASES
+
+    def vertical_accel(self, thrust: float) -> float:
+        """The NED vertical acceleration a level vehicle gets from this thrust (the inverse of
+        frames.accel_to_thrust): g (1 - thrust / hover_thrust)."""
+        return GRAVITY * (1.0 - float(thrust) / self.hover_thrust)
+
     def compute_safe_control(self,
                             state: Dict[str, np.ndarray],
-                            nominal_control: Dict[str, float],
-                            barriers: Dict[str, float]) -> Dict[str, float]:
+                            nominal_control: Dict[str, float]) -> Tuple[Dict[str, float], Tuple[str, ...]]:
         """
-        Compute minimally-invasive safe control
+        The minimally modified control and the names of the rules that changed it.
 
-        Strategy:
-        1. If altitude barrier violated → adjust thrust
-        2. If tilt barrier violated → reduce torques
-        3. If velocity barrier violated → reduce thrust
-        4. If rate barrier violated → damp rates
+        1. Altitude floor (not in GROUND_PHASES) and ceiling: bounds on the vertical acceleration
+           demand, a_z <= lambda^2 h - 2 lambda v_z above the floor, a_z >= -(lambda^2 h' + 2 lambda
+           v_z) below the ceiling (h, h' >= 0 inside), as thrust through the airframe's model.
+        2. Speed above velocity_max: the vertical demand may not add to the vertical speed, and the
+           attitude is levelled.
+        3. Tilt: the commanded tilt limited to tilt_max (direction kept); level if the measured
+           tilt exceeds it.
+        The thrust is never above max_thrust. Torques and rates are passed through.
         """
-        safe_control = nominal_control.copy()
+        safe_control = dict(nominal_control)
+        rules = []
+        z = float(state['position'][2]) - self.ground_z
+        velocity = np.asarray(state['velocity'], dtype=float)
+        vz = float(velocity[2])
 
-        # Altitude safety (NED frame: negative Z = altitude, more negative = higher)
-        # CRITICAL: positive Z means below ground - emergency!
-        z = state['position'][2]
-        vz = state['velocity'][2]
+        thrust = float(nominal_control.get('thrust', self.hover_thrust))
+        a_nominal = self.vertical_accel(thrust)
+        a_low, a_high = -math.inf, math.inf          # bounds on the NED vertical acceleration
+        lam = self.altitude_rate
 
-        if z > -0.5:  # Below 0.5m altitude or underground!
-            # EMERGENCY: Maximum thrust to climb
-            safe_control['thrust'] = 0.95
-            # Level the drone immediately
-            if 'torques' in safe_control:
-                attitude = state['attitude']
-                leveling_torque = -5.0 * np.array([attitude[0], attitude[1], 0.0])
-                safe_control['torques'] = leveling_torque
-            logger.warning(f"  EMERGENCY altitude: z={z:.2f}m (UNDERGROUND!), MAX thrust")
-        elif barriers['altitude'] < self.margin:
-            if z > self.altitude_max - 1.0:  # z > -3.0
-                # Too close to ground - INCREASE thrust proportionally
-                urgency = min(1.0, (z - (self.altitude_max - 3.0)) / 3.0)
-                thrust_boost = 0.1 + 0.3 * urgency
-                safe_control['thrust'] = min(0.95, safe_control['thrust'] + thrust_boost)
-                logger.warning(f"  Altitude safety: z={z:.2f}m (too low), increasing thrust by {thrust_boost:.2f}")
-            elif z < self.altitude_min + 2.0:
-                # Too high altitude - decrease thrust to descend
-                safe_control['thrust'] = max(0.2, safe_control['thrust'] - 0.2)
-                logger.warning(f"  Altitude safety: z={z:.2f}m (too high), decreasing thrust")
-        
-        # Tilt safety
-        if barriers['tilt'] < self.margin:
-            # Reduce torques to level out
-            if 'torques' in safe_control:
-                torques = safe_control['torques']
-                safe_control['torques'] = torques * 0.5  # Cut torques by 50%
-                logger.warning(f"  Tilt safety: reducing torques")
-        
-        # Velocity safety
-        if barriers['velocity'] < self.margin:
-            # Reduce thrust to slow down
-            safe_control['thrust'] = min(0.5, safe_control['thrust'])
-            logger.warning(f"  Velocity safety: limiting thrust")
-        
-        # Rate safety
-        if barriers['rates'] < self.margin:
-            # Aggressive damping
-            if 'torques' in safe_control:
-                rates = state['rates']
-                damping_torques = -2.0 * rates  # Strong damping
-                safe_control['torques'] = damping_torques
-                logger.warning(f"  Rate safety: applying damping")
-        
-        return safe_control
-    
+        # 1. Altitude floor (height above it: altitude_max - z >= 0) and ceiling (z - altitude_min)
+        if self.floor_applies():
+            h = self.altitude_max - z
+            a_high = min(a_high, lam * lam * h - 2.0 * lam * vz)
+        h = z - self.altitude_min
+        a_low = max(a_low, -(lam * lam * h) - 2.0 * lam * vz)
+
+        # 2. Speed: do not add to the vertical speed, and level the attitude
+        speed = float(np.linalg.norm(velocity))
+        level = False
+        if speed >= self.velocity_max - self.margin:
+            if vz < 0.0:
+                a_low = max(a_low, 0.0)              # climbing: no more upward acceleration
+            elif vz > 0.0:
+                a_high = min(a_high, 0.0)            # descending: no more downward acceleration
+            level = True
+            rules.append('velocity')
+
+        a_safe = min(max(a_nominal, a_low), a_high) if a_low <= a_high else a_high
+        if a_safe != a_nominal:
+            thrust = float(accel_to_thrust(a_safe, self.hover_thrust, self.min_thrust, self.max_thrust))
+            rules.append('altitude' if 'velocity' not in rules else 'velocity_vertical')
+        if thrust > self.max_thrust:
+            thrust = self.max_thrust
+            rules.append('max_thrust')
+        if thrust != float(nominal_control.get('thrust', thrust)):
+            safe_control['thrust'] = thrust
+
+        # 3. Tilt: limit the commanded attitude (what PX4 receives); level if already beyond
+        attitude = state['attitude']
+        if 'desired_attitude' in nominal_control:
+            desired = np.array(nominal_control['desired_attitude'], dtype=float)
+            measured_tilt = math.hypot(float(attitude[0]), float(attitude[1]))
+            tilt = math.hypot(desired[0], desired[1])
+            if level or measured_tilt > self.tilt_max:
+                if tilt > 0.0:
+                    desired[0] = desired[1] = 0.0
+                    if not level:
+                        rules.append('tilt')
+            elif tilt > self.tilt_max:
+                desired[0] *= self.tilt_max / tilt
+                desired[1] *= self.tilt_max / tilt
+                rules.append('tilt')
+            if not np.array_equal(desired, nominal_control['desired_attitude']):
+                safe_control['desired_attitude'] = desired
+
+        return safe_control, tuple(dict.fromkeys(rules))
+
     def get_statistics(self) -> Dict[str, any]:
         """Get CBF filter statistics"""
         return {
@@ -219,10 +295,10 @@ if __name__ == "__main__":
     print("=" * 60)
     print("CBF Safety Filter Test")
     print("=" * 60)
-    
+
     # Create CBF filter
     cbf = CBFSafetyFilter()
-    
+
     # Test 1: Safe state
     print("\n[TEST 1] Safe state")
     safe_state = {
@@ -231,32 +307,33 @@ if __name__ == "__main__":
         'attitude': np.array([0.1, 0.05, 0.0]),
         'rates': np.array([0.1, 0.05, 0.0])
     }
-    
+
     is_safe, barriers = cbf.evaluate_safety(safe_state)
     print(f"Safe: {is_safe}")
     print(f"Barriers: {barriers}")
-    
-    nominal_control = {'thrust': 0.5, 'torques': np.array([0.1, 0.1, 0.0])}
+
+    nominal_control = {'thrust': 0.5, 'torques': np.array([0.1, 0.1, 0.0]),
+                       'desired_attitude': np.array([0.1, 0.05, 0.0])}
     safe_control, intervention = cbf.filter_control(safe_state, nominal_control, 0.0)
     print(f"Intervention: {intervention}")
-    
+
     # Test 2: Unsafe altitude
-    print("\n[TEST 2] Too low altitude")
+    print("\n[TEST 2] Too low altitude, descending")
     unsafe_state = {
         'position': np.array([0.0, 0.0, -1.5]),  # Too low!
-        'velocity': np.array([0.0, 0.0, -1.0]),
+        'velocity': np.array([0.0, 0.0, 1.0]),
         'attitude': np.array([0.1, 0.05, 0.0]),
         'rates': np.array([0.1, 0.05, 0.0])
     }
-    
+
     is_safe, barriers = cbf.evaluate_safety(unsafe_state)
     print(f"Safe: {is_safe}")
     print(f"Barriers: {barriers}")
-    
+
     safe_control, intervention = cbf.filter_control(unsafe_state, nominal_control, 1.0)
-    print(f"Intervention: {intervention}")
+    print(f"Intervention: {intervention} ({cbf.last_rules})")
     print(f"Modified control: {safe_control}")
-    
+
     # Test 3: Excessive tilt
     print("\n[TEST 3] Excessive tilt")
     tilted_state = {
@@ -265,15 +342,15 @@ if __name__ == "__main__":
         'attitude': np.array([0.6, 0.5, 0.0]),  # ~35° tilt - unsafe!
         'rates': np.array([0.5, 0.4, 0.0])
     }
-    
+
     is_safe, barriers = cbf.evaluate_safety(tilted_state)
     print(f"Safe: {is_safe}")
     print(f"Barriers: {barriers}")
-    
+
     safe_control, intervention = cbf.filter_control(tilted_state, nominal_control, 2.0)
-    print(f"Intervention: {intervention}")
+    print(f"Intervention: {intervention} ({cbf.last_rules})")
     print(f"Modified control: {safe_control}")
-    
+
     print("\n" + "=" * 60)
     print("[OK] CBF Safety Filter Test Complete")
     print("=" * 60)

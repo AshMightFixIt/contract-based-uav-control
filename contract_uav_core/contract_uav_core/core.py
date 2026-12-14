@@ -15,6 +15,8 @@ Key Innovation:
 """
 
 import math
+from dataclasses import dataclass
+
 import numpy as np
 from typing import Dict, Tuple, Optional, List
 import logging
@@ -22,8 +24,9 @@ import time
 
 from .contracts.monitor import HierarchicalContractMonitor
 from .contracts.spec import ContractStatus
-from .contracts.preflight import ControllerPreflightMixin
+from .contracts.preflight import ControllerPreflightMixin, resolve_airframe
 from .estimation.ekf import ContractAwareEKF
+from .estimation.command import commanded_acceleration
 from .control.switcher import ControllerSwitcher
 from .control.supervisor import FlightModeSupervisor, FlightMode
 from .safety.cbf import CBFSafetyFilter
@@ -31,16 +34,60 @@ from .safety.runtime_monitor import RuntimeMonitor
 from .conditions import ConditionsMixin
 from .switching_policy import SwitchingPolicyMixin
 from .telemetry import TelemetryMixin
-
-# Optional: Horizon-based Pacti planner
-try:
-    from .planning.integrated_planner import IntegratedPlanner
-    from .planning.horizon_planner import PlannerConfig
-    HORIZON_PLANNER_AVAILABLE = True
-except ImportError:
-    HORIZON_PLANNER_AVAILABLE = False
+from .interfaces import SwitchPriority
+from .frames import DEFAULT_HOVER_THRUST, GRAVITY
+# The horizon planner needs no Pacti at run time since W4-09 (it reads config/contracts.json),
+# so it is imported unconditionally (W4-06, T9: the ImportError fallback and its "Pacti not
+# available" message were stale)
+from .planning.integrated_planner import IntegratedPlanner
+from .planning.horizon_planner import PlannerConfig
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ThrustLimits:
+    """The thrust model of the tiers and the safety filter without an airframe file (T6b): a hover
+    thrust within the legacy limits [0, 1]."""
+    hover_thrust: float
+    min_thrust: float = 0.0
+    max_thrust: float = 1.0
+
+    @classmethod
+    def with_hover(cls, hover_thrust: float) -> 'ThrustLimits':
+        """The legacy limits [0, 1] with this hover thrust, which must lie in (0, 1] (ValueError)."""
+        if isinstance(hover_thrust, bool) or not isinstance(hover_thrust, (int, float)) \
+                or not (math.isfinite(hover_thrust) and 0.0 < hover_thrust <= 1.0):
+            raise ValueError(f"hover_thrust must be a number in (0, 1] without an airframe (thrust "
+                             f"limits [0, 1]), got {hover_thrust!r}")
+        return cls(float(hover_thrust))
+
+
+# The largest tilt any tier commands: the MPC's arctan(max_lateral_accel / g) (control/mpc.py)
+MAX_TIER_TILT = math.atan2(3.0, GRAVITY)
+
+
+def airframe_speed_limit(airframe, max_tilt: float = MAX_TIER_TILT) -> Optional[Tuple[float, float, float]]:
+    """The estimator's speed envelope without GPS velocity, (x, y, z) m/s, for an airframe (W4-06,
+    the W4-08 handoff; ContractAwareEKF no_gps_speed_limit), or None (the estimator's default
+    3, 3, 2 m/s, from the legacy scripts' plant) without an airframe or when its mass or drag
+    coefficient is unknown or zero.
+
+    The terminal speeds of the airframe's plant model (sim/quadrotor.py: drag k |v| v) under what
+    the tiers can command: horizontally at the largest tier tilt, sqrt(m g tan(tilt) / k);
+    vertically the faster of a full-thrust climb, sqrt(m g (max / hover - 1) / k), and a
+    minimum-thrust descent, sqrt(m g (1 - min / hover) / k). x500_sitl: 11.1, 11.1, 18.0 m/s.
+    """
+    if airframe is None:
+        return None
+    mass, drag = getattr(airframe, 'mass', None), getattr(airframe, 'drag_coefficient', None)
+    if not mass or not drag:
+        return None
+    hover = float(airframe.hover_thrust)
+    horizontal = math.sqrt(mass * GRAVITY * math.tan(max_tilt) / drag)
+    climb = math.sqrt(mass * GRAVITY * max(float(airframe.max_thrust) / hover - 1.0, 0.0) / drag)
+    sink = math.sqrt(mass * GRAVITY * max(1.0 - float(airframe.min_thrust) / hover, 0.0) / drag)
+    return (horizontal, horizontal, max(climb, sink, 1e-3))
 
 
 class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
@@ -61,9 +108,60 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
     DT_MAX_FACTOR = 2.0
     OVERRUN_FACTOR = 1.5
 
-    def __init__(self, dt: float = 0.02, use_horizon_planner: bool = True):
+    # The horizon planner reads a target more than 15 m away as lost tracking: it adds
+    # (distance - 15) * 0.3 to its tracking error (planning/integrated_planner.py, _convert_state,
+    # max_reasonable_distance), so any waypoint more than 31.7 m away put it over its 5 m safety
+    # limit and into emergency. Since T4 its emergency switches to H-inf at once (EMERGENCY
+    # priority), so a far waypoint turned a 10 m/s cruise into an H-inf one (W4-06). A far
+    # waypoint is not lost tracking: the core shows the planner the setpoint's direction at this
+    # range at most (_planner_target). The benchmarks' waypoints are at most 14.1 m apart.
+    PLANNER_TARGET_RANGE = 15.0  # m, the planner's max_reasonable_distance
+
+    def __init__(self, dt: float = 0.02, use_horizon_planner: bool = True,
+                 flight_log_len: Optional[int] = None, *,
+                 airframe=None, hover_thrust: Optional[float] = None,
+                 gust_limit: Optional[float] = None, on_ground: bool = False,
+                 estimator_mode: str = 'fusion'):
+        """
+        airframe (W4-06, T6): None (default: hover thrust 0.5, thrust limits [0, 1], as before),
+            a packaged airframe's name ('x500_sitl', 'dexi') or a config.airframe.Airframe. It goes
+            to the three tiers (through the switcher), the safety filter, the estimator's command
+            inverse (with the active tier's hover and maximum thrust) and its speed envelope
+            without GPS (airframe_speed_limit), and pre_flight_check as its default airframe.
+        hover_thrust (T6b): None (default) uses the airframe's hover thrust, or 0.5 without one.
+            A value overrides it everywhere the hover is used: the three tiers, the safety filter,
+            the estimator's command inverse (through the tiers), the effort normalisation of the
+            switching signals, and pre-flight (the airframe given to it carries the override,
+            Airframe.with_overrides). It must lie within the airframe's [min_thrust, max_thrust]
+            (without one, (0, 1]), else ValueError (AirframeError with an airframe) naming the range.
+            For the x500 in PX4 SITL: 0.60 is PX4's MPC_THR_HOVER, a SITL run measured 0.728.
+        gust_limit: the estimator's unseen-gust limit in m/s (ContractAwareEKF gust_limit;
+            None: its default, 6 m/s). Set it from the airframe and site.
+        on_ground (T1): start on the ground in IDLE (thrust 0; command_takeoff to fly). False
+            (default): start in the air, as before.
+        estimator_mode (T7): ContractAwareEKF's mode, 'fusion' (default: fuse GPS and IMU) or
+            'passthrough' (PX4's own estimate, as the ROS node gets it).
+        An untrusted position (the estimator's position_trusted) counts as a GPS loss for the
+        supervisor and the switching policy (T7): HOVER with H-inf at EMERGENCY priority, and the
+        T2 time limit.
+        """
         self.dt = dt
         self.time = 0.0
+
+        # The airframe (T6), resolved once, with the hover-thrust override (T6b): the tiers, the
+        # safety filter and pre-flight use it. thrust_model: what the tiers and the filter are
+        # built with (the airframe, ThrustLimits for an override without one, or None: 0.5, [0, 1])
+        self.airframe = resolve_airframe(airframe)
+        self.thrust_model = self.airframe
+        if hover_thrust is not None:
+            if self.airframe is not None:
+                self.airframe = self.thrust_model = self.airframe.with_overrides(hover_thrust=hover_thrust)
+            else:
+                self.thrust_model = ThrustLimits.with_hover(hover_thrust)
+        self.hover_thrust = DEFAULT_HOVER_THRUST if self.thrust_model is None else float(self.thrust_model.hover_thrust)
+        logger.info(f"Hover thrust {self.hover_thrust}"
+                    + (" (override)" if hover_thrust is not None else
+                       f" (airframe {self.airframe.name})" if self.airframe is not None else " (default)"))
 
         # Step timing, reported in the telemetry dict under 'timing' (see control_step)
         self.step_count = 0
@@ -80,38 +178,42 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
 
         # State estimation
         logger.info("Initializing Contract-Aware EKF...")
-        self.ekf = ContractAwareEKF(self.contract_monitor)
+        ekf_options = {}
+        if gust_limit is not None:
+            ekf_options['gust_limit'] = gust_limit
+        speed_limit = airframe_speed_limit(self.airframe)
+        if speed_limit is not None:
+            ekf_options['no_gps_speed_limit'] = speed_limit
+        self.ekf = ContractAwareEKF(self.contract_monitor, mode=estimator_mode, **ekf_options)
 
-        # Controller switcher (PID + H-inf)
+        # Controller switcher (PID + MPC + H-inf), with the airframe's thrust model (T6)
         logger.info("Initializing Controller Switcher...")
-        self.controller_switcher = ControllerSwitcher(dt)
+        self.controller_switcher = ControllerSwitcher(dt, airframe=self.thrust_model)
 
         # Flight mode supervisor
         logger.info("Initializing Flight Mode Supervisor...")
-        self.supervisor = FlightModeSupervisor(dt)
+        self.supervisor = FlightModeSupervisor(dt, on_ground=on_ground)
+        self._last_mode = self.supervisor.get_mode()
 
         # CBF safety filter
         logger.info("Initializing CBF Safety Filter...")
-        self.cbf_filter = CBFSafetyFilter()
+        self.cbf_filter = CBFSafetyFilter(airframe=self.thrust_model)
         self.runtime_monitor = RuntimeMonitor()
 
-        # Horizon-based Pacti planner (optional)
+        # Horizon planner (optional; contract bounds from config/contracts.json, no Pacti at run
+        # time). PlannerConfig.dt is not passed: the planner never reads it (W4-06, T9).
         self.horizon_planner = None
-        self.use_horizon_planner = use_horizon_planner and HORIZON_PLANNER_AVAILABLE
+        self.use_horizon_planner = bool(use_horizon_planner)
         if self.use_horizon_planner:
-            logger.info("Initializing Horizon Planner (Pacti)...")
+            logger.info("Initializing Horizon Planner...")
             planner_config = PlannerConfig(
                 max_horizon=10,
                 min_horizon=3,
-                dt=0.1,  # Coarser planning timestep
                 safety_limit=5.0,
                 margin_threshold=1.0,
                 replan_threshold=0.5
             )
             self.horizon_planner = IntegratedPlanner(planner_config)
-        else:
-            if use_horizon_planner and not HORIZON_PLANNER_AVAILABLE:
-                logger.warning("Horizon planner requested but Pacti not available")
 
         # Mission state
         self.mission_active = False
@@ -122,13 +224,23 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         self.wind_estimate_filtered = 0.0
         self.wind_filter_alpha = 0.15  # Moderate smoothing - responsive but stable
 
-        # Multi-factor switching state
-        self._prev_tracking_error = 0.0   # for error-trend detection
+        # Multi-factor switching state: signal E's last tracking error (None: restart) and the last
+        # thrust demand of a tier, for the effort signal (T3)
+        self._prev_tracking_error = None
+        self._last_thrust_demand = self.hover_thrust
 
-        # Data logging
-        self.flight_log = []
+        # Data logging. flight_log_len: None keeps every step (a list), N > 0 the
+        # newest N (a deque), 0 none (telemetry.py; W4-07, A-R4)
+        self.flight_log = self._new_flight_log(flight_log_len)
 
         logger.info("Adaptive Drone Controller initialized")
+
+    def pre_flight_check(self, initial_conditions: Dict[str, float], mission: Dict[str, any], *,
+                         airframe=None) -> Tuple[bool, str]:
+        """contracts/preflight.py's pre_flight_check, with the core's airframe as the default
+        (W4-06, T6): airframe=None checks against the airframe the core was built with."""
+        return super().pre_flight_check(initial_conditions, mission,
+                                        airframe=self.airframe if airframe is None else airframe)
 
     def update_sensors(self, raw_sensors: Dict[str, any]) -> Dict[str, np.ndarray]:
         """Process raw sensor data into measurements."""
@@ -201,21 +313,28 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         else:
             self.last_wind_sensor = None
 
-        # 2. State estimation (predict + update)
-        self.ekf.predict(dt_predict)  # Propagate state forward (self.dt when t is None)
+        # 2. State estimation (predict + update), told the measured wind (W4-08b round 2, SF-3)
+        # and, once the flight phases know the ground (T1), whether the vehicle is on it
+        # (W4-08b round 2: PX4's vehicle_land_detected.landed); before that the estimator's
+        # heuristic stands, which takes the NED origin for the ground
+        if self.supervisor.ground_tracking:
+            self.ekf.set_landed(self.supervisor.landed)
+        self.ekf.set_wind(raw_sensors.get('wind'))
+        self.ekf.predict(dt_predict)  # Propagate state forward (self.dt when t is None), with the last step's command (10b)
         state, estimation_ok = self.ekf.update(measurements, raw_sensors, self.time)
         state_dict = self.ekf.get_state()
 
-        # 3. GPS availability from sensor contracts
+        # 3. GPS availability from sensor contracts; an untrusted position counts as no GPS for
+        # the switching policy (T7; the supervisor reads position_trusted from the status itself)
         gps_ok, imu_ok = self.ekf.check_sensor_contracts(self.time)
+        position_ok = gps_ok and self.ekf.position_trusted
 
         # 4. Get current setpoint for condition estimation (before supervisor update)
         current_setpoint = self.supervisor.get_current_setpoint(state_dict, self.time)
 
-        # 5. Estimate system conditions
-        # Use a neutral control for initial estimation
+        # 5. Estimate system conditions, with the last thrust demand of a tier (T3: it was a fixed 0.5)
         system_conditions = self.estimate_system_conditions(
-            state_dict, current_setpoint, {'thrust': 0.5, 'torques': np.zeros(3)}
+            state_dict, current_setpoint, {'thrust': self._last_thrust_demand, 'torques': np.zeros(3)}
         )
 
         # 6. [NEW] Horizon Planner - predictive contract cascade
@@ -223,7 +342,8 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         planner_emergency = False
         planner_controller = None
 
-        if self.use_horizon_planner and self.horizon_planner:
+        on_the_ground = self.supervisor.on_the_ground()
+        if self.use_horizon_planner and self.horizon_planner and not on_the_ground:
             # Build environment state for planner
             env = {
                 'wind_speed': system_conditions['wind_speed'],
@@ -232,8 +352,9 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
                 'battery_voltage': raw_sensors.get('battery', {}).get('voltage', 12.0),
             }
 
-            # Update target from supervisor
-            target = current_setpoint.get('position', self.current_target)
+            # Update target from supervisor, at most PLANNER_TARGET_RANGE away (see there)
+            target = self._planner_target(state_dict['position'],
+                                          current_setpoint.get('position', self.current_target))
 
             # Run horizon planner
             planner_controller, planner_emergency, planner_info = self.horizon_planner.update(
@@ -246,35 +367,76 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
 
         # 7. Multi-factor contract-based switching: PID > MPC > H-inf (switching_policy.py)
         recommended = self._recommend_controller(
-            system_conditions, gps_ok, imu_ok, planner_emergency, planner_controller
+            system_conditions, position_ok, imu_ok, planner_emergency, planner_controller
         )
 
         # 8. Supervisor: get setpoint + controller choice
         setpoint, controller_name = self.supervisor.update(
-            state_dict, system_conditions, recommended, gps_ok, self.time
+            state_dict, system_conditions, recommended, gps_ok, self.time,
+            estimator_status=self.ekf.get_status()
         )
+        mode = self.supervisor.get_mode()
+        on_the_ground = self.supervisor.on_the_ground()
+        if mode == FlightMode.TAKEOFF and self._last_mode != FlightMode.TAKEOFF:
+            # a take-off starts the tiers afresh (nothing wound up on the ground, A-F10)
+            for tier in self.controller_switcher.controllers.values():
+                tier.reset()
+        self._last_mode = mode
 
-        # 8. Switch controller if needed
+        # 8. Switch controller if needed. The supervisor's forced H-inf and the planner's
+        # emergency switch at EMERGENCY priority, which skips the switcher's cooldown (W4-06,
+        # P1.5, K14); everything else is NORMAL and waits for it.
+        priority = self.supervisor.selection_priority
+        if planner_emergency and controller_name == 'Hinf':
+            priority = SwitchPriority.EMERGENCY
         current_controller = self.controller_switcher.get_active_controller()
-        if controller_name != current_controller:
+        if controller_name != current_controller and not on_the_ground:
             switched = self.controller_switcher.switch_to(
                 controller_name, self.time,
-                f"Supervisor: {self.supervisor.get_mode().value} mode"
+                f"Supervisor: {self.supervisor.get_mode().value} mode",
+                priority=priority,
             )
             if switched:
                 logger.warning(f"Switched from {current_controller} to {controller_name}")
 
-        # 9. Compute nominal control
-        nominal_control = self.controller_switcher.compute_control(state_dict, setpoint)
+        # 9. Compute nominal control. On the ground (IDLE, LANDED; T1) no tier runs: thrust 0,
+        # level, the current heading. The open-loop landing after a take-off GPS loss gives the
+        # thrust itself (setpoint 'thrust').
+        if on_the_ground:
+            nominal_control = self._idle_command(state_dict)
+        else:
+            nominal_control = self.controller_switcher.compute_control(state_dict, setpoint)
+            if 'thrust' in setpoint:
+                nominal_control['thrust'] = float(setpoint['thrust'])
+        self._last_thrust_demand = (self.controller_switcher.controllers[
+            self.controller_switcher.get_active_controller()].hover_thrust if on_the_ground
+            else float(nominal_control['thrust']))
 
-        # 10. CBF safety filter
+        # 10. CBF safety filter, told the flight phase and the ground (T5: no altitude floor near it)
+        self.cbf_filter.set_flight_phase(mode.value)
+        self.cbf_filter.set_ground_z(self.supervisor.ground_z)
         control, cbf_intervened = self.cbf_filter.filter_control(
             state_dict, nominal_control, self.time
         )
+        self.supervisor.note_thrust(control['thrust'])
+
+        # 10b. The command just sent, as the acceleration it produces, for the EKF's next
+        # predict (W4-08b; estimation/command.py): after the CBF filter, with the hover
+        # and maximum thrust of the tier that made it; a change of that hover thrust shifts the
+        # learned vertical bias with it (round 2, H-3)
+        # On the ground (T1) no command is fed: the estimator learns nothing from thrust 0 there
+        tier = self.controller_switcher.controllers[self.controller_switcher.get_active_controller()]
+        self.ekf.set_hover_thrust(tier.hover_thrust)
+        if on_the_ground:
+            self.ekf.set_command(None)
+        else:
+            self.ekf.set_command(commanded_acceleration(control, state_dict['attitude'], imu_ok,
+                                                        tier.hover_thrust, tier.max_thrust))
 
         # 11.-14. Runtime monitors, contract monitoring and the flight log (telemetry.py)
         active_controller, flight_mode = self._record_step(
-            raw_sensors, state_dict, setpoint, control, cbf_intervened, estimation_ok, planner_info
+            raw_sensors, state_dict, setpoint, control, cbf_intervened, estimation_ok, planner_info,
+            nominal_control=nominal_control
         )
 
         # 15. Telemetry
@@ -321,6 +483,22 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
             self.time += self.dt
         return control, telemetry
 
+    @staticmethod
+    def _idle_command(state: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+        """The command on the ground (IDLE, LANDED): thrust 0, level, the current heading."""
+        return {'thrust': 0.0, 'torques': np.zeros(3),
+                'desired_attitude': np.array([0.0, 0.0, float(state['attitude'][2])]),
+                'desired_rates': np.zeros(3)}
+
+    def _planner_target(self, position: np.ndarray, target: np.ndarray) -> np.ndarray:
+        """The target the core shows the horizon planner: the setpoint, moved toward the vehicle so
+        that it is at most PLANNER_TARGET_RANGE away (same direction)."""
+        offset = np.asarray(target, dtype=float) - position
+        distance = float(np.linalg.norm(offset))
+        if distance <= self.PLANNER_TARGET_RANGE:
+            return target
+        return position + offset * (self.PLANNER_TARGET_RANGE / distance)
+
     def _advance_clock(self, t: float) -> Tuple[float, float]:
         """control_step with a caller time t: set self.time, count, return (raw, clamped) dt."""
         t = float(t)
@@ -347,8 +525,19 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         self.supervisor.command_hover(position, yaw)
 
     def command_land(self):
-        """Initiate controlled landing."""
+        """Initiate controlled landing: down to touchdown, then LANDED (thrust 0)."""
         self.supervisor.command_land()
+
+    def resume_mission(self) -> bool:
+        """Back to the mission from HOVER at once (T2, K08); after a GPS-loss hover the supervisor
+        also resumes on its own once the GPS has been good for RESUME_DWELL. False if there is
+        nothing to resume."""
+        return self.supervisor.resume_mission(self.time)
+
+    def command_takeoff(self, altitude: Optional[float] = None) -> bool:
+        """Take off from the ground (IDLE or LANDED) to `altitude` m (default 5 m) above it; then
+        the loaded mission (TRACK), or HOVER there. False in any other phase."""
+        return self.supervisor.command_takeoff(altitude)
 
     def command_emergency(self):
         """Trigger emergency mode."""

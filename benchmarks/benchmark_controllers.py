@@ -45,7 +45,7 @@ class DroneSimulation:
         thrust = control.get('thrust', 0.5)
         desired_att = control.get('desired_attitude', np.zeros(3))
 
-        vertical_accel = (thrust - 0.5) * 8.0
+        vertical_accel = -(thrust - 0.5) * 8.0  # NED z is down: thrust above hover climbs (K01)
         self.velocity[2] += vertical_accel * self.dt
 
         max_accel = 2.0
@@ -216,8 +216,8 @@ def run_scenario(mode: str):
         else:
             targets.append(WAYPOINTS[-1].copy())
 
-        # Mission complete detection
-        if telemetry['flight_mode'] == 'hover' and wp_idx >= len(WAYPOINTS) - 1 and not mission_complete:
+        # Mission complete detection (the supervisor's status: the last waypoint reached, K07)
+        if sup_status['mission_complete'] and not mission_complete:
             mission_complete = True
             mission_complete_time = t
 
@@ -242,6 +242,7 @@ def run_scenario(mode: str):
         'targets': np.array(targets),
         'mission_complete': mission_complete,
         'mission_complete_time': mission_complete_time,
+        'waypoints_reached': controller.supervisor.get_status()['waypoints_reached'],
     }
 
 
@@ -280,9 +281,8 @@ def compute_metrics(data):
     # Max tilt (roll/pitch)
     tilt_angles = np.sqrt(att[:, 0]**2 + att[:, 1]**2)
 
-    # Waypoints completed
-    max_wp = max(wp_idx)
-    waypoints_completed = min(max_wp, len(WAYPOINTS))
+    # Waypoints completed (the supervisor's count, 0 to N; K07)
+    waypoints_completed = data['waypoints_reached']
 
     # Mission time
     if data['mission_complete'] and data['mission_complete_time'] is not None:

@@ -99,8 +99,8 @@ def run_scenario(mode: str):
             wp_completion_times[last_wp_idx] = t
             last_wp_idx = wp_idx
 
-        # Mission complete detection
-        if telemetry['flight_mode'] == 'hover' and wp_idx >= len(WAYPOINTS) - 1 and not mission_complete:
+        # Mission complete detection (the supervisor's status: the last waypoint reached, K07)
+        if sup_status['mission_complete'] and not mission_complete:
             mission_complete = True
             mission_complete_time = t
             if last_wp_idx not in wp_completion_times:
@@ -126,6 +126,7 @@ def run_scenario(mode: str):
         'wp_completion_times': wp_completion_times,
         'mission_complete': mission_complete,
         'mission_complete_time': mission_complete_time,
+        'waypoints_reached': controller.supervisor.get_status()['waypoints_reached'],
     }
 
 
@@ -153,9 +154,8 @@ def compute_metrics(data):
     # Energy
     total_energy = np.sum(thrusts) * DT
 
-    # Waypoints completed
-    max_wp = max(wp_idx)
-    waypoints_completed = min(max_wp, len(WAYPOINTS))
+    # Waypoints completed (the supervisor's count, 0 to N; K07)
+    waypoints_completed = data['waypoints_reached']
 
     # Lap time (mission completion time)
     if data['mission_complete'] and data['mission_complete_time'] is not None:

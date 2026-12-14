@@ -1,9 +1,11 @@
 """ControllerSwitcher.switch_to(..., priority): the default reproduces today's decisions.
 
-The priority is only recorded (switch_history); its semantics arrive in P1.5.
+The priority is recorded in switch_history. NORMAL (the default) obeys the
+cooldown as before; since W4-06 (P1.5, K14) EMERGENCY skips it.
 EXPECTED holds the decisions of the switcher at commit 79d0287 (before the
 priority existed) on the scripted sequence SEQ, recorded by running it there:
 (return value, active controller, last_switch_time) after each request.
+EXPECTED_EMERGENCY holds the same sequence with every request at EMERGENCY.
 """
 from __future__ import annotations
 
@@ -64,14 +66,50 @@ def test_default_priority_reproduces_the_legacy_decisions():
     assert all(r.priority is SwitchPriority.NORMAL and r.reason == 'scripted' for r in history)
 
 
-def test_emergency_is_recorded_but_switches_like_normal_until_p1_5():
-    """Update this test when P1.5 gives EMERGENCY its own semantics (K14)."""
+# W4-06 (P1.5, K14): the same sequence at EMERGENCY. The two requests the cooldown refused
+# (Hinf at 4.99 s, PID at 9.99 s) now switch; everything else is as EXPECTED.
+EXPECTED_EMERGENCY = [
+    (False, 'PID', -5.0),    # already active
+    (True, 'MPC', 0.0),
+    (True, 'Hinf', 4.99),    # inside the cooldown: EMERGENCY skips it
+    (False, 'Hinf', 4.99),   # already active
+    (False, 'Hinf', 4.99),   # unknown controller
+    (False, 'Hinf', 4.99),   # already active
+    (True, 'PID', 9.99),     # inside the cooldown of the 4.99 s switch: skipped too
+    (False, 'PID', 9.99),    # already active
+    (True, 'MPC', 12.0),
+    (False, 'MPC', 12.0),    # already active
+    (True, 'PID', 1e9),
+]
+
+
+def test_emergency_skips_the_cooldown():
+    """P1.5 (K14): an EMERGENCY switch is never blocked by the cooldown, and is recorded as such."""
     from contract_uav_core.interfaces import SwitchPriority
 
-    _, _, integrals = run()
-    switcher, decisions, integrals_emergency = run(priority=SwitchPriority.EMERGENCY)
-    assert decisions == EXPECTED and integrals_emergency == integrals
+    switcher, decisions, _ = run(priority=SwitchPriority.EMERGENCY)
+    assert decisions == EXPECTED_EMERGENCY
     assert {r.priority for r in switcher.switch_history} == {SwitchPriority.EMERGENCY}
+    assert [(r.time, r.from_controller, r.to_controller) for r in switcher.switch_history] == [
+        (0.0, 'PID', 'MPC'), (4.99, 'MPC', 'Hinf'), (9.99, 'Hinf', 'PID'),
+        (12.0, 'PID', 'MPC'), (1e9, 'MPC', 'PID')]
+
+
+def test_a_normal_switch_after_an_emergency_one_still_waits_for_the_cooldown():
+    """P1.5 (K14): an EMERGENCY switch restarts the cooldown, so switching back down (NORMAL) within
+    5 s of it is refused, and allowed once the 5 s are over."""
+    from contract_uav_core.control.switcher import ControllerSwitcher
+    from contract_uav_core.interfaces import SwitchPriority
+
+    switcher = ControllerSwitcher(dt=0.02)
+    assert switcher.switch_to('MPC', 10.0)                                         # normal
+    assert switcher.switch_to('Hinf', 11.0, priority=SwitchPriority.EMERGENCY)     # 1 s later
+    assert not switcher.switch_to('PID', 15.99)                                    # back down: refused
+    assert not switcher.switch_to('MPC', 15.99)
+    assert switcher.get_active_controller() == 'Hinf' and switcher.last_switch_time == 11.0
+    assert switcher.switch_to('PID', 16.0)
+    assert [r.priority for r in switcher.switch_history] == [
+        SwitchPriority.NORMAL, SwitchPriority.EMERGENCY, SwitchPriority.NORMAL]
 
 
 def test_priority_is_validated_and_history_is_bounded():

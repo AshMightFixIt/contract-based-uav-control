@@ -4,7 +4,10 @@ between them (moved from controllers.py, with its self-test).
 
 Time is explicit: switch_to takes the caller's current_time (the core passes
 its self.time); the switcher reads no clock of its own. switch_to also takes a
-SwitchPriority, recorded in switch_history; its semantics arrive in P1.5.
+SwitchPriority, recorded in switch_history. NORMAL obeys the 5 s cooldown;
+EMERGENCY skips it (W4-06, P1.5, K14): a safety switch is never blocked. Every
+switch, of either priority, restarts the cooldown, so a NORMAL switch (back down,
+say) within 5 s of an EMERGENCY one is still refused.
 
 Self-test: python -m contract_uav_core.control.switcher
 """
@@ -38,11 +41,13 @@ class ControllerSwitcher:
 
     SWITCH_HISTORY_LEN = 1000  # switch_history keeps the newest this many switches
     
-    def __init__(self, dt: float = 0.02):
+    def __init__(self, dt: float = 0.02, airframe=None):
+        """airframe: optional, passed to the three tiers (their hover thrust and thrust limits,
+        control/base.py; W4-06, T6). None: hover 0.5, limits [0, 1], as before."""
         self.controllers = {
-            'PID': PIDController(dt),
-            'MPC': MPCController(dt),
-            'Hinf': HInfinityController(dt),
+            'PID': PIDController(dt, airframe=airframe),
+            'MPC': MPCController(dt, airframe=airframe),
+            'Hinf': HInfinityController(dt, airframe=airframe),
         }
         
         self.active_controller = 'PID'
@@ -62,8 +67,9 @@ class ControllerSwitcher:
         """Switch to a different controller.
 
         current_time: the caller's time in seconds (the cooldown is measured on it).
-        priority: recorded in switch_history. It does not change the decision yet:
-            every priority obeys the same rules as NORMAL (semantics arrive in P1.5).
+        priority: recorded in switch_history. NORMAL is refused within switch_cooldown
+            of the last switch; EMERGENCY skips the cooldown (W4-06, P1.5, K14). Both
+            restart it.
         Returns True if the switch happened.
         """
         priority = SwitchPriority(priority)
@@ -75,13 +81,21 @@ class ControllerSwitcher:
         if controller_name == self.active_controller:
             return False  # Already active
         
-        # Check cooldown
-        if current_time - self.last_switch_time < self.switch_cooldown:
+        # Check cooldown: NORMAL only; an EMERGENCY switch is never blocked (K14)
+        if (priority is SwitchPriority.NORMAL
+                and current_time - self.last_switch_time < self.switch_cooldown):
             logger.debug(f"Switch blocked by cooldown ({self.switch_cooldown}s)")
             return False
         
-        # Bumpless transfer: capture integral state from outgoing controller before switch
-        outgoing_integral = self.controllers[self.active_controller].get_integral_state()
+        # Bumpless transfer: capture integral state from outgoing controller before switch.
+        # Not on an EMERGENCY switch (W4-06): it comes with a new setpoint (HOVER, LAND,
+        # EMERGENCY), and the MPC's integral state is its last acceleration command, which
+        # carries its push toward the old setpoint. Handed to the H-inf's integral it kept
+        # pushing on: after a GPS loss in a 4.8 m/s cruise the vehicle crept on at 0.65 m/s.
+        if priority is SwitchPriority.EMERGENCY:
+            outgoing_integral = np.zeros(3)
+        else:
+            outgoing_integral = self.controllers[self.active_controller].get_integral_state()
         previous = self.active_controller
 
         # Perform switch
