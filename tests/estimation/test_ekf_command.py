@@ -333,17 +333,20 @@ def test_the_core_passes_the_command_it_sent_to_the_next_predict():
 
 
 def test_the_core_passes_the_command_after_the_safety_filter():
-    """The command handed over is the one sent, after the CBF filter: below 0.5 m the filter
-    replaces the tier's thrust with 0.95, and that is what the estimator gets."""
+    """The command handed over is the one sent, after the CBF filter. W4-06 (T5) changed the filter:
+    it used to replace the tier's thrust with 0.95 below 0.5 m; now, in flight, its 2 m floor bounds
+    the vertical acceleration demand. Here the vehicle is about 0.5 m up and the tier descends
+    toward a target on the ground, so the floor raises the thrust, and that thrust (with the
+    estimated attitude and the active tier's hover thrust) is what the estimator gets."""
     from contract_uav_core.core import AdaptiveDroneController
     from contract_uav_core.frames import attitude_thrust_to_accel
     ctrl = AdaptiveDroneController(dt=DT, use_horizon_planner=False)
-    target = np.array([0.0, 0.0, -5.0])
+    target = np.array([0.0, 0.0, 0.0])
     conditions = {'gps_satellites': 12.0, 'gps_hdop': 0.8, 'imu_temperature': 25.0, 'imu_calibrated': 1.0,
                   'battery_voltage': 12.4, 'motor_temperature': 25.0, 'wind_speed': 1.0, 'disturbance': 0.2}
     assert ctrl.pre_flight_check(conditions, {'target_position': target, 'waypoints': [target]})[0]
     assert ctrl.start_mission()
-    raw = {'gps': {'position': np.array([0.0, 0.0, -0.2]), 'velocity': np.zeros(3), 'valid': True,
+    raw = {'gps': {'position': np.array([0.0, 0.0, -1.0]), 'velocity': np.zeros(3), 'valid': True,
                    'satellites': 12, 'hdop': 0.8},
            'imu': {'attitude': np.zeros(3), 'rates': np.zeros(3), 'valid': True,
                    'calibrated': True, 'temperature': 25.0},
@@ -353,9 +356,11 @@ def test_the_core_passes_the_command_after_the_safety_filter():
     ctrl.ekf.set_command = lambda accel: (sent.append(accel), original_set(accel))
     ctrl.controller_switcher.compute_control = lambda *a: nominal.append(original_compute(*a)) or nominal[-1]
     control, telemetry = ctrl.control_step(raw)
-    assert telemetry['cbf_intervened'] and control['thrust'] == 0.95
-    assert nominal[0]['thrust'] != control['thrust']
-    assert np.array_equal(sent[0], attitude_thrust_to_accel(telemetry['attitude'], 0.95, 0.5))
+    assert telemetry['flight_mode'] == 'track' and telemetry['cbf_intervened']
+    assert ctrl.cbf_filter.last_rules == ('altitude',)
+    assert nominal[0]['thrust'] < 0.5 < control['thrust']            # the tier descends; the filter climbs
+    hover = ctrl.controller_switcher.controllers[telemetry['active_controller']].hover_thrust
+    assert np.array_equal(sent[0], attitude_thrust_to_accel(telemetry['attitude'], control['thrust'], hover))
 
 
 # --- the bias's bounds (fix round, review R-08b S-2) ---------------------------------------------
