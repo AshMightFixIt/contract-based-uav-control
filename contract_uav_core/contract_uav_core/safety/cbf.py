@@ -11,6 +11,8 @@ import numpy as np
 from typing import Dict, Tuple, Optional
 import logging
 
+from ..frames import DEFAULT_HOVER_THRUST
+
 logger = logging.getLogger(__name__)
 
 
@@ -31,7 +33,17 @@ class CBFSafetyFilter:
     If nominal control violates CBF, filter finds minimal modification
     """
     
-    def __init__(self):
+    def __init__(self, airframe=None):
+        """airframe: optional; anything with hover_thrust, min_thrust and max_thrust (a
+        config.airframe.Airframe; W4-06, T6). None: hover 0.5, thrust limits [0, 1]."""
+        # Collective thrust model, as the tiers have it (control/base.py)
+        if airframe is None:
+            self.hover_thrust, self.min_thrust, self.max_thrust = DEFAULT_HOVER_THRUST, 0.0, 1.0
+        else:
+            self.hover_thrust = float(airframe.hover_thrust)
+            self.min_thrust = float(airframe.min_thrust)
+            self.max_thrust = float(airframe.max_thrust)
+
         # Safety bounds
         self.altitude_min = -50.0  # meters (NED frame, so negative)
         self.altitude_max = -2.0   # meters

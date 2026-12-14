@@ -293,13 +293,21 @@ class ContractAwareEKF:
     PX4_RESET_COUNTERS = {'xy': 'xy_reset_counter', 'z': 'z_reset_counter'}
 
     def __init__(self, contract_monitor: HierarchicalContractMonitor, *, mode: str = 'fusion',
-                 gust_limit: float = UNSEEN_GUST_LIMIT):
+                 gust_limit: float = UNSEEN_GUST_LIMIT,
+                 no_gps_speed_limit: Optional[Tuple[float, float, float]] = None):
         """mode: 'fusion' (default) fuses GPS and IMU measurements; 'passthrough' (T7) takes
         PX4's own position and velocity estimate as the state (see update()).
         gust_limit: the largest wind change, m/s, assumed without a wind measurement
-        (set_gust_limit; default UNSEEN_GUST_LIMIT, 6 m/s)."""
+        (set_gust_limit; default UNSEEN_GUST_LIMIT, 6 m/s).
+        no_gps_speed_limit: (x, y, z) m/s, the speed envelope without GPS velocity for this
+        vehicle (W4-06, from the airframe); None keeps NO_GPS_SPEED_LIMIT."""
         if mode not in self.MODES:
             raise ValueError(f"mode must be one of {self.MODES}, not {mode!r}")
+        if no_gps_speed_limit is not None:
+            limit = tuple(float(v) for v in no_gps_speed_limit)
+            if len(limit) != 3 or not all(math.isfinite(v) and v > 0.0 for v in limit):
+                raise ValueError(f"no_gps_speed_limit must be 3 finite speeds > 0 m/s, not {no_gps_speed_limit!r}")
+            self.NO_GPS_SPEED_LIMIT = limit
         self.mode = mode
         self.contract_monitor = contract_monitor
         self.gust_limit = self.UNSEEN_GUST_LIMIT

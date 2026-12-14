@@ -1,8 +1,11 @@
 """G1.7 (gate 1, docs/ROADMAP.md): safety switches are never blocked; normal ones still wait.
 
-W4-06 (P1.5, K14). The whole core (AdaptiveDroneController.control_step, the planner on)
-flies the reference plant sim/quadrotor.py built from x500_sitl.yaml, closed loop at dt =
-0.02 s, toward a waypoint 10 m north at 5 m height, in a 0.5 m/s wind. At t = 6 s the wind
+W4-06 (P1.5, K14). The whole core (AdaptiveDroneController.control_step), built with
+airframe='x500_sitl', flies the reference plant sim/quadrotor.py built from the same airframe
+file, closed loop at dt = 0.02 s, toward a waypoint 200 m north at 5 m height (it cruises at
+about 10 m/s, so it is still on the way at the events), in a 0.5 m/s wind. The horizon planner
+is off: on this cruise it declares its own emergency, which would add its own EMERGENCY switches
+(tests/switching/test_emergency_priority.py covers those). At t = 6 s the wind
 sensor reports 4 m/s, above the PID's 3 m/s assumption, so the policy asks for the MPC and
 the core makes a NORMAL switch. One second after that switch, inside the switcher's 5 s
 cooldown:
@@ -27,10 +30,10 @@ pytestmark = pytest.mark.usefixtures("core_package")
 
 DT = 0.02
 START = np.array([0.0, 0.0, -5.0])
-TARGET = np.array([10.0, 0.0, -5.0])
+TARGET = np.array([200.0, 0.0, -5.0])
 WIND_STEP = 6.0     # s: the wind sensor reports 4 m/s from here
 GOOD = {'gps_satellites': 12.0, 'gps_hdop': 0.8, 'imu_temperature': 25.0, 'imu_calibrated': 1.0,
-        'battery_voltage': 12.4, 'motor_temperature': 30.0, 'wind_speed': 0.5, 'disturbance': 0.2}
+        'battery_voltage': 15.6, 'motor_temperature': 30.0, 'wind_speed': 0.5, 'disturbance': 0.2}
 
 
 def fly(event, seconds=20.0):
@@ -45,7 +48,7 @@ def fly(event, seconds=20.0):
     airframe = load_airframe('x500_sitl')
     logging.disable(logging.WARNING)
     try:
-        ctrl = AdaptiveDroneController(dt=DT)
+        ctrl = AdaptiveDroneController(dt=DT, use_horizon_planner=False, airframe=airframe)
         assert ctrl.pre_flight_check(GOOD, {'target_position': TARGET, 'waypoints': [TARGET]})[0]
         assert ctrl.start_mission()
         switcher = ctrl.controller_switcher
@@ -81,7 +84,7 @@ def fly(event, seconds=20.0):
                    'imu': {'attitude': s.attitude + rng.normal(0, 0.001, 3),
                            'rates': s.rates + rng.normal(0, 0.001, 3),
                            'valid': True, 'calibrated': True, 'temperature': 25.0},
-                   'battery': {'voltage': 12.4}, 'motors': {'temperature': 30.0},
+                   'battery': {'voltage': 15.6}, 'motors': {'temperature': 30.0},
                    'wind': {'speed': sensed, 'direction': 0.0}}
             control, tel = ctrl.control_step(raw)
             rows.append((t, gps, tel['active_controller'], tel['flight_mode']))

@@ -22,7 +22,7 @@ import time
 
 from .contracts.monitor import HierarchicalContractMonitor
 from .contracts.spec import ContractStatus
-from .contracts.preflight import ControllerPreflightMixin
+from .contracts.preflight import ControllerPreflightMixin, resolve_airframe
 from .estimation.ekf import ContractAwareEKF
 from .estimation.command import commanded_acceleration
 from .control.switcher import ControllerSwitcher
@@ -33,6 +33,7 @@ from .conditions import ConditionsMixin
 from .switching_policy import SwitchingPolicyMixin
 from .telemetry import TelemetryMixin
 from .interfaces import SwitchPriority
+from .frames import GRAVITY
 # The horizon planner needs no Pacti at run time since W4-09 (it reads config/contracts.json),
 # so it is imported unconditionally (W4-06, T9: the ImportError fallback and its "Pacti not
 # available" message were stale)
@@ -40,6 +41,33 @@ from .planning.integrated_planner import IntegratedPlanner
 from .planning.horizon_planner import PlannerConfig
 
 logger = logging.getLogger(__name__)
+
+
+# The largest tilt any tier commands: the MPC's arctan(max_lateral_accel / g) (control/mpc.py)
+MAX_TIER_TILT = math.atan2(3.0, GRAVITY)
+
+
+def airframe_speed_limit(airframe, max_tilt: float = MAX_TIER_TILT) -> Optional[Tuple[float, float, float]]:
+    """The estimator's speed envelope without GPS velocity, (x, y, z) m/s, for an airframe (W4-06,
+    the W4-08 handoff; ContractAwareEKF no_gps_speed_limit), or None (the estimator's default
+    3, 3, 2 m/s, from the legacy scripts' plant) without an airframe or when its mass or drag
+    coefficient is unknown or zero.
+
+    The terminal speeds of the airframe's plant model (sim/quadrotor.py: drag k |v| v) under what
+    the tiers can command: horizontally at the largest tier tilt, sqrt(m g tan(tilt) / k);
+    vertically the faster of a full-thrust climb, sqrt(m g (max / hover - 1) / k), and a
+    minimum-thrust descent, sqrt(m g (1 - min / hover) / k). x500_sitl: 11.1, 11.1, 18.0 m/s.
+    """
+    if airframe is None:
+        return None
+    mass, drag = getattr(airframe, 'mass', None), getattr(airframe, 'drag_coefficient', None)
+    if not mass or not drag:
+        return None
+    hover = float(airframe.hover_thrust)
+    horizontal = math.sqrt(mass * GRAVITY * math.tan(max_tilt) / drag)
+    climb = math.sqrt(mass * GRAVITY * max(float(airframe.max_thrust) / hover - 1.0, 0.0) / drag)
+    sink = math.sqrt(mass * GRAVITY * max(1.0 - float(airframe.min_thrust) / hover, 0.0) / drag)
+    return (horizontal, horizontal, max(climb, sink, 1e-3))
 
 
 class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
@@ -61,9 +89,22 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
     OVERRUN_FACTOR = 1.5
 
     def __init__(self, dt: float = 0.02, use_horizon_planner: bool = True,
-                 flight_log_len: Optional[int] = None):
+                 flight_log_len: Optional[int] = None, *,
+                 airframe=None, gust_limit: Optional[float] = None):
+        """
+        airframe (W4-06, T6): None (default: hover thrust 0.5, thrust limits [0, 1], as before),
+            a packaged airframe's name ('x500_sitl', 'dexi') or a config.airframe.Airframe. It goes
+            to the three tiers (through the switcher), the safety filter, the estimator's command
+            inverse (with the active tier's hover and maximum thrust) and its speed envelope
+            without GPS (airframe_speed_limit), and pre_flight_check as its default airframe.
+        gust_limit: the estimator's unseen-gust limit in m/s (ContractAwareEKF gust_limit;
+            None: its default, 6 m/s). Set it from the airframe and site.
+        """
         self.dt = dt
         self.time = 0.0
+
+        # The airframe (T6), resolved once: the tiers, the safety filter and pre-flight use it
+        self.airframe = resolve_airframe(airframe)
 
         # Step timing, reported in the telemetry dict under 'timing' (see control_step)
         self.step_count = 0
@@ -80,11 +121,17 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
 
         # State estimation
         logger.info("Initializing Contract-Aware EKF...")
-        self.ekf = ContractAwareEKF(self.contract_monitor)
+        ekf_options = {}
+        if gust_limit is not None:
+            ekf_options['gust_limit'] = gust_limit
+        speed_limit = airframe_speed_limit(self.airframe)
+        if speed_limit is not None:
+            ekf_options['no_gps_speed_limit'] = speed_limit
+        self.ekf = ContractAwareEKF(self.contract_monitor, **ekf_options)
 
-        # Controller switcher (PID + H-inf)
+        # Controller switcher (PID + MPC + H-inf), with the airframe's thrust model (T6)
         logger.info("Initializing Controller Switcher...")
-        self.controller_switcher = ControllerSwitcher(dt)
+        self.controller_switcher = ControllerSwitcher(dt, airframe=self.airframe)
 
         # Flight mode supervisor
         logger.info("Initializing Flight Mode Supervisor...")
@@ -92,7 +139,7 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
 
         # CBF safety filter
         logger.info("Initializing CBF Safety Filter...")
-        self.cbf_filter = CBFSafetyFilter()
+        self.cbf_filter = CBFSafetyFilter(airframe=self.airframe)
         self.runtime_monitor = RuntimeMonitor()
 
         # Horizon planner (optional; contract bounds from config/contracts.json, no Pacti at run
@@ -127,6 +174,13 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         self.flight_log = self._new_flight_log(flight_log_len)
 
         logger.info("Adaptive Drone Controller initialized")
+
+    def pre_flight_check(self, initial_conditions: Dict[str, float], mission: Dict[str, any], *,
+                         airframe=None) -> Tuple[bool, str]:
+        """contracts/preflight.py's pre_flight_check, with the core's airframe as the default
+        (W4-06, T6): airframe=None checks against the airframe the core was built with."""
+        return super().pre_flight_check(initial_conditions, mission,
+                                        airframe=self.airframe if airframe is None else airframe)
 
     def update_sensors(self, raw_sensors: Dict[str, any]) -> Dict[str, np.ndarray]:
         """Process raw sensor data into measurements."""

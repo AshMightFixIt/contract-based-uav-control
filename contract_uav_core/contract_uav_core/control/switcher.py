@@ -41,11 +41,13 @@ class ControllerSwitcher:
 
     SWITCH_HISTORY_LEN = 1000  # switch_history keeps the newest this many switches
     
-    def __init__(self, dt: float = 0.02):
+    def __init__(self, dt: float = 0.02, airframe=None):
+        """airframe: optional, passed to the three tiers (their hover thrust and thrust limits,
+        control/base.py; W4-06, T6). None: hover 0.5, limits [0, 1], as before."""
         self.controllers = {
-            'PID': PIDController(dt),
-            'MPC': MPCController(dt),
-            'Hinf': HInfinityController(dt),
+            'PID': PIDController(dt, airframe=airframe),
+            'MPC': MPCController(dt, airframe=airframe),
+            'Hinf': HInfinityController(dt, airframe=airframe),
         }
         
         self.active_controller = 'PID'
