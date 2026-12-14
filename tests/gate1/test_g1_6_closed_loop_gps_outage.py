@@ -73,6 +73,10 @@ class Run:
         logging.disable(logging.WARNING)
         try:
             ctrl = AdaptiveDroneController(dt=DT)
+            # W4-06 (T2): after a GPS-loss hover the supervisor resumes the mission 2 s after the
+            # GPS returns; these runs measure the hover through the outage and the return, so it
+            # holds the hover (the 80 m waypoint of the flying cases would otherwise be resumed)
+            ctrl.supervisor.auto_resume = False
             if gust_limit is not None:
                 ctrl.ekf.set_gust_limit(gust_limit)
             if core_hover is not None:

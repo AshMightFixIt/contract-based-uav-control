@@ -515,6 +515,12 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         """Initiate controlled landing: down to touchdown, then LANDED (thrust 0)."""
         self.supervisor.command_land()
 
+    def resume_mission(self) -> bool:
+        """Back to the mission from HOVER at once (T2, K08); after a GPS-loss hover the supervisor
+        also resumes on its own once the GPS has been good for RESUME_DWELL. False if there is
+        nothing to resume."""
+        return self.supervisor.resume_mission(self.time)
+
     def command_takeoff(self, altitude: Optional[float] = None) -> bool:
         """Take off from the ground (IDLE or LANDED) to `altitude` m (default 5 m) above it; then
         the loaded mission (TRACK), or HOVER there. False in any other phase."""

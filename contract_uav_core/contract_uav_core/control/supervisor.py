@@ -20,6 +20,14 @@ Flight Modes (the phases of a whole flight, W4-06 T1):
 Without on_ground=True or command_takeoff the supervisor starts in HOVER and a
 mission starts TRACK at once: today's start in the air.
 
+Back to the mission (T2, K08): a HOVER after a GPS loss resumes what it interrupted (TRACK, or
+the take-off) on its own once the GPS has been good, with a trusted position, for RESUME_DWELL
+(auto_resume), and resume_mission() resumes at once. A HOVER whose position estimate is
+untrusted for UNTRUSTED_HOVER_LIMIT lands (PX4's failsafe lands at once without a position).
+A reset of the estimate (the estimator's reset counters, after a GPS outage) keeps the intended
+setpoint: the setpoint is shifted by the jump and the shift returns to zero at
+RESET_RETURN_SPEED_XY / _Z, so the vehicle flies back at a limited speed.
+
 Mission status (get_status, K07): waypoints_reached counts the waypoints
 confirmed reached (0 to N) and mission_complete is True only once the last one
 is; a hover for any other reason (a GPS loss on the way, say) is not complete.
@@ -107,6 +115,20 @@ class FlightModeSupervisor:
     BLIND_SINK_ACCEL = 0.1      # m/s^2
     BLIND_TIME_MARGIN = 1.5
 
+    # Back to the mission (T2, K08): a HOVER after a GPS loss resumes on its own once the GPS has
+    # been good, with a trusted position, for this long.
+    RESUME_DWELL = 2.0          # s
+    # A HOVER (any reason) whose position is untrusted (the estimator's position_trusted: eph > 5 m
+    # or, while no height is measured, epv > 3.5 m) for this long lands. The clock starts when the
+    # flag drops, not at the loss: 1.7 s after any GPS loss without a wind sensor (the gust limit),
+    # 2.8-3.1 s in hover with one (W4-08b round 3). 20 s: G1.6's 20 s hover outage holds within
+    # 0.65 m (untrusted for about 17 s); the dead-reckoned estimate keeps worsening after that.
+    UNTRUSTED_HOVER_LIMIT = 20.0  # s
+    # After a reset of the estimate (W4-08b: xy_reset_counter / delta_xy, z_reset_counter / delta_z)
+    # the setpoint keeps its intended point and the vehicle returns to it at these speeds.
+    RESET_RETURN_SPEED_XY = 2.0   # m/s (the estimator's own glide speed, MAX_RECOVERY_SPEED)
+    RESET_RETURN_SPEED_Z = 1.0    # m/s
+
     def __init__(self, dt: float = 0.02, *, on_ground: bool = False):
         """on_ground: start in IDLE on the ground (command_takeoff to fly); False (default): start
         in HOVER in the air, as before W4-06."""
@@ -156,6 +178,7 @@ class FlightModeSupervisor:
         self.landing_yaw = 0.0
         self.touchdown_since: Optional[float] = None
         self.landed_time: Optional[float] = None
+        self._landing_trusted = True                      # the landing's position was trusted last step
         # The open-loop landing after a take-off GPS loss (BLIND_*): None, or its profile
         self.blind_landing: Optional[Dict] = None
         # (thrust, measured vz) of the last BLIND_WINDOW with GPS (note_thrust)
@@ -171,8 +194,19 @@ class FlightModeSupervisor:
         self.last_transition_time = 0.0
         self.transition_cooldown = 1.0  # seconds
 
-        # Sensor availability
+        # Sensor availability; the estimator's position_trusted (from update's estimator_status)
         self.gps_available = True
+        self.position_trusted = True
+
+        # Back to the mission (T2): resume on its own (auto_resume), the mode a GPS-loss hover
+        # interrupted, since when the GPS has been good, since when the position is untrusted
+        self.auto_resume = True
+        self.resume_mode: Optional[FlightMode] = None
+        self.position_good_since: Optional[float] = None
+        self.untrusted_since: Optional[float] = None
+        # Reset events (T2): the estimator's last counters, and the setpoint shift still to return
+        self._reset_counters: Optional[Tuple] = None
+        self.reset_offset = np.zeros(3)
 
         # The priority of the last controller selection (_select_controller)
         self.selection_priority = SwitchPriority.NORMAL
@@ -264,11 +298,14 @@ class FlightModeSupervisor:
         self._last_vz = float(state['velocity'][2]) if gps_available else None
         if estimator_status is not None:
             self.bias_learned = bool(estimator_status.get('bias_learned', True))
+            self.position_trusted = bool(estimator_status.get('position_trusted', True))
+            self._note_resets(estimator_status)
 
         # Check automatic mode transitions
         self._check_transitions(state, system_conditions, gps_available, current_time)
         self._update_hover_brake(state)
         self._update_phase(state, current_time)
+        self._decay_reset_offset()
 
         # Generate setpoint for current mode
         setpoint = self._generate_setpoint(state, current_time)
@@ -292,6 +329,9 @@ class FlightModeSupervisor:
         logger.warning(f"FLIGHT MODE: {old_mode.value} -> {mode.value}")
 
     def _start_hover(self, state, reason: str, braking: bool, current_time: float):
+        if reason == 'gps_loss':
+            self.resume_mode = self.mode if self.mode in (FlightMode.TRACK, FlightMode.TAKEOFF) else None
+            self.position_good_since = None
         self.hover_position = state['position'].copy()
         self.hover_yaw = state['attitude'][2]
         self._set_mode(FlightMode.HOVER, current_time)
@@ -331,12 +371,99 @@ class FlightModeSupervisor:
         if self.mode == FlightMode.TAKEOFF and not gps_available:
             self._takeoff_gps_loss(state, current_time)
 
+        if self.mode == FlightMode.HOVER:
+            self._check_hover(state, gps_available, current_time)
+
         # Recovery from EMERGENCY -> HOVER when conditions improve (after the mode cooldown)
         if (self.mode == old_mode == FlightMode.EMERGENCY
                 and current_time - self.last_transition_time >= self.transition_cooldown):
             rates_norm = np.linalg.norm(state['rates'])
             if wind < 5.0 and disturbance < 3.0 and rates_norm < 0.5:
                 self._start_hover(state, 'emergency_over', False, current_time)
+
+    def _check_hover(self, state, gps_available, current_time):
+        """HOVER: the time limit on an untrusted position (any reason), then the resumption after a
+        GPS-loss hover (auto_resume, RESUME_DWELL of good GPS with a trusted position)."""
+        if self.position_trusted:
+            self.untrusted_since = None
+        elif self.untrusted_since is None:
+            self.untrusted_since = current_time
+        elif current_time - self.untrusted_since >= self.UNTRUSTED_HOVER_LIMIT - 1e-9:
+            logger.warning(f"Position untrusted for {self.UNTRUSTED_HOVER_LIMIT:.0f} s in HOVER: landing")
+            self.untrusted_since = None
+            self.command_land()
+            self.last_transition_time = current_time
+            return
+        if self.hover_reason != 'gps_loss':
+            return
+        if not (gps_available and self.position_trusted):
+            self.position_good_since = None
+            return
+        if self.position_good_since is None:
+            self.position_good_since = current_time
+        if self.auto_resume and current_time - self.position_good_since >= self.RESUME_DWELL - 1e-9:
+            self.resume_mission(current_time)
+
+    def resume_mission(self, current_time: Optional[float] = None) -> bool:
+        """Back to the mission from HOVER (T2, K08): what a GPS-loss hover interrupted (TRACK or the
+        take-off), else TRACK if waypoints are left. False, and nothing changes, outside HOVER or
+        with nothing to resume (the mission is complete, or none is loaded)."""
+        if self.mode != FlightMode.HOVER:
+            return False
+        target = self.resume_mode
+        if target is None or (target == FlightMode.TRACK and (self.mission_complete or not self.waypoints)):
+            target = FlightMode.TRACK if self.waypoints and not self.mission_complete else None
+        if target is None:
+            return False
+        self.resume_mode = None
+        self.position_good_since = None
+        self.untrusted_since = None
+        self._set_mode(target, current_time)
+        logger.info(f"Mission resumed: {target.value}")
+        return True
+
+    def _note_resets(self, status: Dict):
+        """A reset of the estimate (T2; W4-08b's reset events): the setpoint is shifted by the jump
+        of the published position, so the controller sees no step, and the shift returns to zero at
+        RESET_RETURN_SPEED_* (_decay_reset_offset): the vehicle flies back to the intended point at
+        a limited speed. PX4 shifts its setpoints by the delta and keeps them there, which keeps a
+        real drift (a 12.9 m gust drift in G1.6); here the intended point is kept."""
+        counters = (status.get('xy_reset_counter', 0), status.get('z_reset_counter', 0))
+        previous, self._reset_counters = self._reset_counters, counters
+        if previous is None or self.mode in GROUND_MODES:
+            return
+        if counters[0] != previous[0]:
+            self.reset_offset[0:2] += np.asarray(status.get('delta_xy', np.zeros(2)), dtype=float)
+        if counters[1] != previous[1]:
+            self.reset_offset[2] += float(status.get('delta_z', 0.0))
+
+    def _decay_reset_offset(self):
+        if self.mode in GROUND_MODES or self.hover_braking or self.blind_landing is not None:
+            self.reset_offset[:] = 0.0
+            return
+        horizontal = float(np.hypot(self.reset_offset[0], self.reset_offset[1]))
+        if horizontal > 0.0:
+            self.reset_offset[0:2] *= max(horizontal - self.RESET_RETURN_SPEED_XY * self.dt, 0.0) / horizontal
+        vertical = self.reset_offset[2]
+        if vertical != 0.0:
+            self.reset_offset[2] = math.copysign(max(abs(vertical) - self.RESET_RETURN_SPEED_Z * self.dt, 0.0),
+                                                 vertical)
+
+    def _with_reset_offset(self, setpoint: Dict) -> Dict:
+        """The setpoint shifted by the reset offset still to return, moving back at the return speeds."""
+        offset = self.reset_offset
+        if not offset.any() or self.mode in GROUND_MODES or self.blind_landing is not None:
+            return setpoint
+        setpoint = dict(setpoint)
+        setpoint['position'] = setpoint['position'] + offset
+        velocity = np.array(setpoint.get('velocity', np.zeros(3)), dtype=float)
+        horizontal = float(np.hypot(offset[0], offset[1]))
+        if horizontal > 0.0:
+            velocity[0:2] -= offset[0:2] / horizontal * self.RESET_RETURN_SPEED_XY
+        if offset[2] != 0.0:
+            velocity[2] -= math.copysign(self.RESET_RETURN_SPEED_Z, offset[2])
+        setpoint['velocity'] = velocity
+        return setpoint
 
     def _takeoff_gps_loss(self, state, current_time):
         """A GPS loss during the take-off. Still on the ground: abort (IDLE). Airborne with the
@@ -415,16 +542,29 @@ class FlightModeSupervisor:
                 self.landing_setpoint_z = float(state['position'][2])
                 self.landing_yaw = float(state['attitude'][2])
                 self.touchdown_since = None
+                self._landing_trusted = self.gps_available and self.position_trusted
             if self.blind_landing is not None:
                 if current_time - self.blind_landing['start'] >= self.blind_landing['landed_after']:
                     self._touchdown(current_time)
                 return
-            if self.landing_setpoint_z < self.ground_z + self.LAND_PUSH_DEPTH:
+            # Without GPS or with an untrusted position (the time-limit landing) the estimated
+            # height cannot say where the ground is: the descent goes on, with no floor, and
+            # touchdown waits for a trusted position (as PX4's Descend waits for its land detector).
+            # Declared from a dead-reckoned estimate, LANDED cut the thrust 6 m up (G1.6, 40 s).
+            trusted = self.gps_available and self.position_trusted
+            floor = self.ground_z + self.LAND_PUSH_DEPTH
+            if trusted and not self._landing_trusted:
+                # trusted again (the estimate has been reset to the measurement): the descent
+                # restarts from where the vehicle is, not from the dead-reckoned setpoint
+                self.landing_setpoint_z = min(float(state['position'][2]), floor)
+            self._landing_trusted = trusted
+            if self.landing_setpoint_z < floor or not trusted:
                 rate = self.LAND_SPEED if self.ground_z - self.landing_setpoint_z > self.LAND_CRAWL_HEIGHT \
                     else self.LAND_CRAWL_SPEED
-                self.landing_setpoint_z = min(self.landing_setpoint_z + rate * self.dt,
-                                              self.ground_z + self.LAND_PUSH_DEPTH)
-            near = (height <= self.LAND_DETECT_HEIGHT
+                self.landing_setpoint_z += rate * self.dt
+            if trusted:
+                self.landing_setpoint_z = min(self.landing_setpoint_z, floor)
+            near = (trusted and height <= self.LAND_DETECT_HEIGHT
                     and abs(float(state['velocity'][2])) <= self.LAND_DETECT_SPEED)
             if not near:
                 self.touchdown_since = None
@@ -462,7 +602,11 @@ class FlightModeSupervisor:
     # --- setpoints ----------------------------------------------------------------------------------
 
     def _generate_setpoint(self, state, current_time) -> Dict:
-        """Generate setpoint for current mode."""
+        """Generate setpoint for current mode (shifted by a reset offset still to return, T2)."""
+        return self._with_reset_offset(self._mode_setpoint(state, current_time))
+
+    def _mode_setpoint(self, state, current_time) -> Dict:
+        """The current mode's own setpoint."""
         if self.mode == FlightMode.TRACK:
             return self._setpoint_track(state)
         elif self.mode == FlightMode.HOVER:
@@ -554,7 +698,8 @@ class FlightModeSupervisor:
         start = self.landing_start_position if self.landing_start_position is not None else state['position']
         if self.blind_landing is not None:
             return self._setpoint_blind(start, current_time)
-        descending = self.landing_setpoint_z < self.ground_z + self.LAND_PUSH_DEPTH
+        descending = (self.landing_setpoint_z < self.ground_z + self.LAND_PUSH_DEPTH
+                      or not (self.gps_available and self.position_trusted))
         rate = self.LAND_SPEED if self.ground_z - self.landing_setpoint_z > self.LAND_CRAWL_HEIGHT \
             else self.LAND_CRAWL_SPEED
         return {
@@ -638,6 +783,7 @@ class FlightModeSupervisor:
             'waypoints_reached': self.waypoints_reached,
             'mission_complete': self.mission_complete,
             'hover_reason': self.hover_reason if self.mode == FlightMode.HOVER else None,
+            'position_trusted': self.position_trusted,
             'landed': self.landed,
             'ground_z': self.ground_z,
             'gps_available': self.gps_available

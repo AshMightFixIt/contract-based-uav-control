@@ -22,7 +22,6 @@ import logging
 logging.basicConfig(level=logging.ERROR, format='%(message)s')
 
 from contract_uav_core.core import AdaptiveDroneController
-from contract_uav_core.control.supervisor import FlightMode
 from contract_uav_core.sim.sensor_faults import SensorFaultInjector, create_standard_degradation_schedule
 from contract_uav_core.sim.outputs import output_file
 
@@ -209,7 +208,6 @@ def run_sensor_degradation_demo():
     last_phase = ""
     mission_complete = False
     mission_complete_time = None
-    was_degraded = False
 
     for step in range(9000):  # 180 seconds max (mission complete triggers early exit)
         t = step * 0.02
@@ -234,19 +232,9 @@ def run_sensor_degradation_demo():
         else:
             fusion_mode = 'dead_reckoning'
 
-        # Resume TRACK mode when GPS recovers and waypoints remain
+        # The supervisor resumes the mission itself after a GPS-loss hover (K08)
         sup_status = controller.supervisor.get_status()
         wp_idx = sup_status['waypoint_idx']
-        if (telemetry['flight_mode'] == 'hover' and
-                gps_ok and imu_ok and
-                was_degraded and
-                wp_idx < len(waypoints) and
-                not mission_complete):
-            controller.supervisor.mode = FlightMode.TRACK
-            was_degraded = False
-
-        if not gps_ok or not imu_ok:
-            was_degraded = True
 
         # Get sensor health
         health = fault_injector.get_sensor_health(t)
