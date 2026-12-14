@@ -540,3 +540,88 @@ def test_g1_6_an_unseen_gust_without_a_wind_sensor_stays_within_3_sigma(label, a
     assert run.t[flagged] - run.t[lost[0]] < 2.0
     assert np.linalg.norm(run.est_pos[flagged] - run.true_pos[flagged]) < 1.0
     run.assert_honest()
+
+
+def passthrough_flight(epv, loss=None, seconds=45.0):
+    """The G1.3-like flight of review R-08B (R2-Q3) in mode='passthrough': the core runs for 10 s with
+    the vehicle disarmed on the ground, arms with a hover target 5 m up, hovers, and is commanded to
+    land at 25 s (it descends to the CBF's 2 m; the core does not touch down yet). The GPS dict is
+    PX4's vehicle_local_position as the node passes it: the truth with 1 cm and 1 cm/s of noise, eph
+    0.5 m, epv `epv`, evh and evv 0.1. loss = (t, seconds): PX4's estimate is invalid then (valid
+    False, which the node sends when xy_valid or z_valid is False). Returns per step: time, valid,
+    position_trusted, the published epv, the published position's true 3-D error."""
+    from contract_uav_core.core import AdaptiveDroneController
+    from contract_uav_core.estimation.ekf import ContractAwareEKF
+    from contract_uav_core.interfaces import AttitudeThrustCommand
+    from contract_uav_core.sim.quadrotor import QuadrotorParams, QuadrotorPlant
+    logging.disable(logging.WARNING)
+    try:
+        ctrl = AdaptiveDroneController(dt=DT)
+        ctrl.ekf = ContractAwareEKF(ctrl.contract_monitor, mode='passthrough')
+        assert ctrl.pre_flight_check(GOOD, {'target_position': START, 'waypoints': [START]})[0]
+        assert ctrl.start_mission()
+        ctrl.command_hover(np.zeros(3))                          # held on the ground until armed
+        plant = QuadrotorPlant(QuadrotorParams(mass=2.0, hover_thrust=0.5, max_thrust=1.0,
+                                               attitude_time_constant=0.1, drag_coefficient=0.05),
+                               position=(0.0, 0.0, 0.0))
+        rng = np.random.default_rng(1)
+        s = plant.state
+        rows = []
+        for k in range(int(round(seconds / DT))):
+            t = k * DT
+            if k == int(round(10.0 / DT)):
+                ctrl.command_hover(START)
+            if k == int(round(25.0 / DT)):
+                ctrl.command_land()
+            valid = loss is None or not (loss[0] <= t < loss[0] + loss[1])
+            gps = {'position': s.position + rng.normal(0, 0.01, 3), 'velocity': s.velocity + rng.normal(0, 0.01, 3),
+                   'valid': valid, 'satellites': 12 if valid else 2, 'hdop': 0.8 if valid else 10.0,
+                   'eph': 0.5, 'epv': epv, 'evh': 0.1, 'evv': 0.1}
+            raw = {'gps': gps, 'imu': {'attitude': s.attitude + rng.normal(0, 0.001, 3),
+                                       'rates': s.rates + rng.normal(0, 0.001, 3),
+                                       'valid': True, 'calibrated': True, 'temperature': 25.0},
+                   'battery': {'voltage': 12.4}, 'motors': {'temperature': 30.0},
+                   'wind': {'speed': 0.5, 'direction': 0.0}}
+            control, tel = ctrl.control_step(raw)
+            status = ctrl.ekf.get_status()
+            rows.append((t, valid, status['position_trusted'], status['epv'],
+                         np.linalg.norm(tel['position'] - s.position)))
+            command = AttitudeThrustCommand.from_legacy(control)
+            if t < 10.0:                                         # disarmed: the core runs, no thrust
+                command = AttitudeThrustCommand(attitude=command.attitude, thrust=0.0)
+            s = plant.step(command, DT)
+    finally:
+        logging.disable(logging.NOTSET)
+    t, valid, trusted, published_epv, error = (np.array(c) for c in zip(*rows))
+    return t, valid.astype(bool), trusted.astype(bool), published_epv, error
+
+
+@pytest.mark.parametrize("epv", [3.0, 4.0, 6.0])
+def test_g1_6_passthrough_flight_with_a_poor_px4_epv_stays_trusted(epv):
+    """G1.6 (round 3, review R-08B R2-SF-2): in pass-through, PX4's estimate valid throughout the
+    flight but reporting a poor vertical accuracy (epv 3, 4, 6 m: a GNSS height reference, start-up
+    convergence): the position stays trusted on every step, on the ground, climbing, hovering and
+    descending, and the published epv is PX4's. The epv test (POSITION_UNTRUSTED_EPV, 3.5 m) is for
+    the estimator's own dead-reckoned height and applies only while no height is measured; at 883c9cd
+    it applied to PX4's measured one, and the position was untrusted on all 2250 steps with epv 4 and
+    6 m, which W4-06 would treat as a GPS loss."""
+    t, valid, trusted, published_epv, error = passthrough_flight(epv)
+    assert valid.all() and trusted.all(), np.flatnonzero(~trusted)[:5]
+    assert np.allclose(published_epv[t > 1.0], epv)
+    assert error.max() < 0.1                                   # PX4's estimate, published as it is
+
+
+@pytest.mark.parametrize("epv, within", [(3.0, 2.0), (4.0, DT), (6.0, DT)])
+def test_g1_6_passthrough_estimate_lost_at_takeoff_is_flagged_untrusted(epv, within):
+    """G1.6 (round 3, R2-SF-2): the same flight with PX4's estimate lost 2 s after arming for 8 s (as
+    NB-1's take-off, in pass-through). The height is then the estimator's own dead reckoning, started
+    from PX4's last epv, so the epv test applies again: position_trusted drops within `within` s of
+    the loss (measured 1.66 s from epv 3 m; at the first step from 4 and 6 m, already above 3.5 m),
+    stays False to the end of the loss, and is True again on every step with PX4's estimate valid."""
+    t, valid, trusted, _, _ = passthrough_flight(epv, loss=(12.0, 8.0))
+    lost = np.flatnonzero(~valid)
+    assert len(lost) == int(round(8.0 / DT))
+    flagged = lost[np.argmax(~trusted[lost])]
+    assert not trusted[flagged] and t[flagged] - t[lost[0]] < within
+    assert not trusted[flagged:lost[-1] + 1].any()
+    assert trusted[valid].all()

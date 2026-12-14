@@ -50,6 +50,8 @@ What W4-08b changed (closed loop without GPS):
 - Round 3 (review R-08B, round 2 re-check):
   - R2-SF-1: without a wind measurement a wind change is unseen: the envelope allows one up to
     the gust limit (UNSEEN_GUST_LIMIT, 6 m/s; gust_limit, set_gust_limit()).
+  - R2-SF-2: the epv test of position_trusted applies to the estimator's own height only: not to
+    a measured one's accuracy (PX4's epv in pass-through), only to the glide's offset from it.
 """
 
 import math
@@ -224,6 +226,17 @@ class ContractAwareEKF:
     # per-axis sigma at which eph reaches its threshold. Taking off with the plant hovering at 0.728
     # and the tiers at 0.6, GPS lost 2 s after arming, it drops at a 3.7 m true error, 0.4 s before
     # ground contact (with 5 m: at 5.0 m, after contact).
+    # Round 3 (review R-08B R2-SF-2): it is about the estimator's own height, which is what a
+    # hover-thrust error not yet learned moves, so the published epv is tested only while no GPS z
+    # position was used in this update (fused or reset; in pass-through, PX4's estimate is invalid or
+    # its z_valid is False). A measured height is as good as its source says: in pass-through P_zz is
+    # PX4's epv^2, and with a valid PX4 estimate reporting epv 4 m the position was untrusted on every
+    # step of a normal flight (W4-06 maps untrusted to a GPS loss); PX4 flags a height it cannot use
+    # with z_valid itself. In fusion mode the GPS height is gated and weighted by its own accuracy
+    # (gps_noise), and with GPS the filter's epv stays below 1.5 m in the benchmarks. While the height
+    # is measured, only the estimator's own part is tested: the glide's vertical offset from the
+    # estimate, as eph counts the horizontal one (a return 3.5-5 m off glides untrusted for up to
+    # 0.75 s, as at 883c9cd).
     POSITION_UNTRUSTED_EPV = 3.5  # m
     # Round 2 (review R-08B SF-3): an unseen wind change moves the vehicle relative to the estimate,
     # which assumes the drag it learned: the vehicle drifts toward moving with the new air, so its
@@ -1041,7 +1054,9 @@ class ContractAwareEKF:
           position covariance, so the covariance stays honest.
         - Reset (W4-08b, T2): a channel whose offset exceeds RESET_OFFSET is reset instead of
           glided (_reset_on_return), and so is one PX4 reports reset (px4_counters).
-        - The position is trusted while the published eph <= POSITION_UNTRUSTED_EPH.
+        - The position is trusted while the published eph <= POSITION_UNTRUSTED_EPH and, without a
+          GPS height in this update, the published epv <= POSITION_UNTRUSTED_EPV; with one, while the
+          glide's vertical offset is within it (round 2, NB-1; round 3, R2-SF-2).
         """
         used = set()
         for key in ('gps_position', 'gps_velocity'):
@@ -1122,8 +1137,13 @@ class ContractAwareEKF:
         if self.command_available:          # after a reset, so the reset itself teaches nothing
             self._observe_command_bias(observed_before)
 
-        self.position_trusted = bool(self._eph() <= self.POSITION_UNTRUSTED_EPH
-                                     and self._epv() <= self.POSITION_UNTRUSTED_EPV)
+        # round 3, R2-SF-2: with the height measured, only the glide's own offset from it is tested
+        # against POSITION_UNTRUSTED_EPV, not the measurement's accuracy
+        if 2 in used:
+            vertical = self.glide_offset is None or abs(float(self.glide_offset[2])) <= self.POSITION_UNTRUSTED_EPV
+        else:
+            vertical = self._epv() <= self.POSITION_UNTRUSTED_EPV
+        self.position_trusted = bool(vertical and self._eph() <= self.POSITION_UNTRUSTED_EPH)
 
     def _px4_reset_counters(self, sensors: Dict[str, any]) -> Dict[str, float]:
         """PX4's reset counters in sensors['gps'] (pass-through, T2): {channel: value} of those
@@ -1330,10 +1350,12 @@ class ContractAwareEKF:
         delta_xy (2,) / delta_z hold the jump of the published position at the last one. A
         controller that holds a setpoint shifts it by the delta when the counter changes.
         Round 2 (review R-08B NB-1, H-4), for the flight phases: position_trusted is also False
-        once epv > POSITION_UNTRUSTED_EPV; bias_learned: the bias has been learned in flight for
-        BIAS_LEARNED_TIME in both channels, and bias_learned_time (2,) the seconds learned per
-        channel (horizontal, vertical). Until then dead reckoning cannot know a hover-thrust error
-        (the covariance says so). outage_time (3,): seconds without GPS velocity per axis.
+        once epv > POSITION_UNTRUSTED_EPV while no GPS height is used (round 3, R2-SF-2: a measured
+        height counts only by its glide offset, not by PX4's epv); bias_learned: the bias has been
+        learned in flight for BIAS_LEARNED_TIME in both channels, and bias_learned_time (2,) the
+        seconds learned per channel (horizontal, vertical). Until then dead reckoning cannot know a
+        hover-thrust error (the covariance says so). outage_time (3,): seconds without GPS velocity
+        per axis.
         """
         return {
             'quality': self.estimation_quality,

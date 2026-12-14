@@ -152,3 +152,62 @@ def test_passthrough_without_a_valid_key_uses_nothing():
     step(ekf, later, later_sensors)
     assert 'gps_position' not in ekf.last_fused and 'gps_velocity' not in ekf.last_fused
     assert np.allclose(ekf.get_state()["position"], [10.0 + DT, -4.0, -5.0])   # predicted on at 1 m/s
+
+
+def test_passthrough_a_measured_height_is_trusted_whatever_its_epv():
+    """Round 3 (review R-08B R2-SF-2): the epv test (POSITION_UNTRUSTED_EPV, 3.5 m) is for the
+    estimator's own dead-reckoned height. A height PX4 reports valid is trusted with any epv (at
+    883c9cd, epv 4 m made a valid estimate untrusted on every step); eph > 5 m still flags it
+    (test_passthrough_flags_a_poor_estimate_untrusted), as PX4's own position failsafe does."""
+    for epv in (3.0, 3.6, 10.0):
+        ekf = make_ekf(mode='passthrough')
+        meas, sensors = px4([3.0, 4.0, -5.0], [0.0, 0.0, 0.0], eph=0.5, epv=epv)
+        for k in range(5):
+            step(ekf, meas, sensors, k * DT)
+            assert ekf.position_trusted, (epv, k)
+            assert ekf.get_status()['epv'] == pytest.approx(epv)
+
+
+def test_passthrough_an_unmeasured_height_is_untrusted_beyond_the_epv_limit():
+    """When PX4 flags its height invalid (z_valid False, the rest valid), the height is predicted on
+    from PX4's last one, with the variance of PX4's last epv: the epv test applies again, at once from
+    4 m, and from 3 m once the variance has grown past 3.5 m. (NB-1's case in fusion mode, the GPS lost
+    at take-off: test_untrusted_flag_follows_epv_too and the G1.6 take-off tests.)"""
+    for epv, trusted_at_first in ((4.0, False), (3.0, True)):
+        ekf = make_ekf(mode='passthrough')
+        meas, sensors = px4([3.0, 4.0, -5.0], [0.0, 0.0, 0.0], eph=0.5, epv=epv, evh=0.1, evv=0.1)
+        step(ekf, meas, sensors)
+        assert ekf.position_trusted
+        sensors['gps']['z_valid'] = False
+        step(ekf, meas, sensors)
+        assert ekf.last_fused['gps_position'] == (0, 1)
+        assert ekf.position_trusted is trusted_at_first, epv
+        for k in range(600):                       # 12 s
+            step(ekf, meas, sensors, 1.0 + k * DT)
+        assert not ekf.position_trusted and ekf.get_status()['eph'] < 1.0, epv
+
+
+def test_passthrough_a_vertical_glide_beyond_the_epv_limit_is_untrusted():
+    """With the height measured again, the estimator's own part still counts: the published height's
+    glide offset from the estimate. PX4's height is invalid for 2 s while the estimate dead-reckons a
+    2 m/s descent that did not happen; back, 4 m off, the published height glides at 2 m/s and the
+    position is untrusted while the vertical offset exceeds POSITION_UNTRUSTED_EPV (3.5 m: 0.25 s),
+    as eph counts a horizontal glide."""
+    ekf = make_ekf(mode='passthrough')
+    meas, sensors = px4([3.0, 4.0, -5.0], [0.0, 0.0, 2.0], eph=0.5, epv=0.5, evh=0.1, evv=0.1)
+    step(ekf, meas, sensors)
+    sensors['gps'].update(z_valid=False, v_z_valid=False)
+    for k in range(100):                             # 2 s: the estimate descends 4 m
+        step(ekf, meas, sensors, 1.0 + k * DT)
+    assert ekf.x[2] == pytest.approx(-1.0, abs=0.05) and ekf.get_status()['epv'] < 3.5
+    meas, sensors = px4([3.0, 4.0, -5.0], [0.0, 0.0, 0.0], eph=0.5, epv=0.5, evh=0.1, evv=0.1)
+    offsets, trusted = [], []
+    for k in range(150):
+        step(ekf, meas, sensors, 3.0 + k * DT)
+        offsets.append(abs(ekf.get_status()['glide_offset'][2]))
+        trusted.append(ekf.position_trusted)
+        assert ekf.last_fused['gps_position'] == (0, 1, 2)
+    offsets, trusted = np.array(offsets), np.array(trusted)
+    assert offsets[0] > 3.9 and not trusted[0]
+    assert np.array_equal(trusted, offsets <= ekf.POSITION_UNTRUSTED_EPV)
+    assert trusted[-1] and ekf.get_status()['z_reset_counter'] == 0
