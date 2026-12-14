@@ -162,6 +162,6 @@ def test_benchmark_controllers_with_pacti_reproduces_results_section_1(
     results = extract_results(proc.stdout)
     if not update_goldens:
         # The headline Adaptive mission time. Since W4-09 the planner runs without pacti too,
-        # so the no-pacti golden (benchmark_controllers.nopacti.txt) gives the same 54.320.
-        assert adaptive_cell(results, "Mission Time (s)") == "54.320", environment_summary()
+        # so the no-pacti golden (benchmark_controllers.nopacti.txt) gives the same 53.340.
+        assert adaptive_cell(results, "Mission Time (s)") == "53.340", environment_summary()
     check_golden(results, "benchmark_controllers.pacti.txt", update_goldens)

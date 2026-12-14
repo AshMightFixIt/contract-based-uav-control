@@ -2,7 +2,7 @@
 # for `make test-pacti`, and for planning/export_contracts.py, which writes the
 # planner's limits to contract_uav_core/config/contracts.json. The horizon planner
 # runs without pacti, so benchmarks/benchmark_controllers.py gives the same
-# results with or without it (Adaptive mission time 54.320 s).
+# results with or without it (Adaptive mission time 53.340 s).
 #
 # Python floor: 3.10
 #   - pacti 0.3.1 declares Requires-Python >=3.10 on PyPI and requires
