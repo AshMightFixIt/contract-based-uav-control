@@ -32,14 +32,11 @@ from .safety.runtime_monitor import RuntimeMonitor
 from .conditions import ConditionsMixin
 from .switching_policy import SwitchingPolicyMixin
 from .telemetry import TelemetryMixin
-
-# Optional: Horizon-based Pacti planner
-try:
-    from .planning.integrated_planner import IntegratedPlanner
-    from .planning.horizon_planner import PlannerConfig
-    HORIZON_PLANNER_AVAILABLE = True
-except ImportError:
-    HORIZON_PLANNER_AVAILABLE = False
+# The horizon planner needs no Pacti at run time since W4-09 (it reads config/contracts.json),
+# so it is imported unconditionally (W4-06, T9: the ImportError fallback and its "Pacti not
+# available" message were stale)
+from .planning.integrated_planner import IntegratedPlanner
+from .planning.horizon_planner import PlannerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -97,23 +94,20 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         self.cbf_filter = CBFSafetyFilter()
         self.runtime_monitor = RuntimeMonitor()
 
-        # Horizon-based Pacti planner (optional)
+        # Horizon planner (optional; contract bounds from config/contracts.json, no Pacti at run
+        # time). PlannerConfig.dt is not passed: the planner never reads it (W4-06, T9).
         self.horizon_planner = None
-        self.use_horizon_planner = use_horizon_planner and HORIZON_PLANNER_AVAILABLE
+        self.use_horizon_planner = bool(use_horizon_planner)
         if self.use_horizon_planner:
-            logger.info("Initializing Horizon Planner (Pacti)...")
+            logger.info("Initializing Horizon Planner...")
             planner_config = PlannerConfig(
                 max_horizon=10,
                 min_horizon=3,
-                dt=0.1,  # Coarser planning timestep
                 safety_limit=5.0,
                 margin_threshold=1.0,
                 replan_threshold=0.5
             )
             self.horizon_planner = IntegratedPlanner(planner_config)
-        else:
-            if use_horizon_planner and not HORIZON_PLANNER_AVAILABLE:
-                logger.warning("Horizon planner requested but Pacti not available")
 
         # Mission state
         self.mission_active = False
