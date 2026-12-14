@@ -18,6 +18,7 @@ from enum import Enum
 import logging
 
 from ..contracts.envelope import emergency_wind_threshold
+from ..interfaces import SwitchPriority
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,9 @@ class FlightModeSupervisor:
 
         # Sensor availability
         self.gps_available = True
+
+        # The priority of the last controller selection (_select_controller)
+        self.selection_priority = SwitchPriority.NORMAL
 
         logger.info("Flight Mode Supervisor initialized")
 
@@ -129,18 +133,21 @@ class FlightModeSupervisor:
         return setpoint, controller
 
     def _check_transitions(self, state, conditions, gps_available, current_time):
-        """Automatic mode transitions based on conditions."""
-        if current_time - self.last_transition_time < self.transition_cooldown:
-            return
+        """Automatic mode transitions based on conditions.
 
+        Safety transitions happen on the step their condition appears, whatever the mode
+        cooldown (W4-06, P1.5, K14): EMERGENCY on a wind above emergency_wind or a disturbance
+        above 5, and HOVER on a GPS loss in TRACK. The others (the recovery from EMERGENCY) wait
+        transition_cooldown after the last transition, as before.
+        """
         old_mode = self.mode
+        wind = conditions.get('wind_speed', 0.0)
+        disturbance = conditions.get('disturbance', 0.0)
 
         # EMERGENCY takes priority: only for truly dangerous conditions
         # H-inf handles wind up to 25 m/s in TRACK mode; emergency is for
         # extreme disturbances or loss of controllability
         if self.mode != FlightMode.EMERGENCY:
-            wind = conditions.get('wind_speed', 0.0)
-            disturbance = conditions.get('disturbance', 0.0)
             if wind > self.emergency_wind or disturbance > 5.0:
                 self.mode = FlightMode.EMERGENCY
                 self.emergency_altitude = min(state['position'][2] - 2.0, -5.0)
@@ -152,10 +159,9 @@ class FlightModeSupervisor:
             self.hover_yaw = state['attitude'][2]
             self.mode = FlightMode.HOVER
 
-        # Recovery from EMERGENCY -> HOVER when conditions improve
-        if self.mode == FlightMode.EMERGENCY:
-            wind = conditions.get('wind_speed', 0.0)
-            disturbance = conditions.get('disturbance', 0.0)
+        # Recovery from EMERGENCY -> HOVER when conditions improve (after the mode cooldown)
+        if (self.mode == old_mode == FlightMode.EMERGENCY
+                and current_time - self.last_transition_time >= self.transition_cooldown):
             rates_norm = np.linalg.norm(state['rates'])
             if wind < 5.0 and disturbance < 3.0 and rates_norm < 0.5:
                 self.hover_position = state['position'].copy()
@@ -286,14 +292,15 @@ class FlightModeSupervisor:
         - EMERGENCY / LAND -> always H-inf
         - HOVER without GPS -> H-inf
         Otherwise, use the contract-recommended controller.
+
+        Sets selection_priority: SwitchPriority.EMERGENCY for an override (the core then
+        switches at once, skipping the switcher's cooldown; W4-06, P1.5, K14), NORMAL for the
+        recommendation.
         """
-        if self.mode == FlightMode.EMERGENCY:
-            return 'Hinf'
-        if self.mode == FlightMode.LAND:
-            return 'Hinf'
-        if self.mode == FlightMode.HOVER and not self.gps_available:
-            return 'Hinf'
-        return recommended
+        forced = (self.mode in (FlightMode.EMERGENCY, FlightMode.LAND)
+                  or (self.mode == FlightMode.HOVER and not self.gps_available))
+        self.selection_priority = SwitchPriority.EMERGENCY if forced else SwitchPriority.NORMAL
+        return 'Hinf' if forced else recommended
 
     def get_mode(self) -> FlightMode:
         return self.mode

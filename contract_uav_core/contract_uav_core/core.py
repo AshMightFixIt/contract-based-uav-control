@@ -32,6 +32,7 @@ from .safety.runtime_monitor import RuntimeMonitor
 from .conditions import ConditionsMixin
 from .switching_policy import SwitchingPolicyMixin
 from .telemetry import TelemetryMixin
+from .interfaces import SwitchPriority
 # The horizon planner needs no Pacti at run time since W4-09 (it reads config/contracts.json),
 # so it is imported unconditionally (W4-06, T9: the ImportError fallback and its "Pacti not
 # available" message were stale)
@@ -252,12 +253,18 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
             state_dict, system_conditions, recommended, gps_ok, self.time
         )
 
-        # 8. Switch controller if needed
+        # 8. Switch controller if needed. The supervisor's forced H-inf and the planner's
+        # emergency switch at EMERGENCY priority, which skips the switcher's cooldown (W4-06,
+        # P1.5, K14); everything else is NORMAL and waits for it.
+        priority = self.supervisor.selection_priority
+        if planner_emergency and controller_name == 'Hinf':
+            priority = SwitchPriority.EMERGENCY
         current_controller = self.controller_switcher.get_active_controller()
         if controller_name != current_controller:
             switched = self.controller_switcher.switch_to(
                 controller_name, self.time,
-                f"Supervisor: {self.supervisor.get_mode().value} mode"
+                f"Supervisor: {self.supervisor.get_mode().value} mode",
+                priority=priority,
             )
             if switched:
                 logger.warning(f"Switched from {current_controller} to {controller_name}")

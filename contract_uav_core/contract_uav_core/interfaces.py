@@ -140,9 +140,13 @@ class AttitudeThrustCommand:
 class SwitchPriority(Enum):
     """Priority of a controller switch request (ControllerSwitcher.switch_to).
 
-    Recorded in the switcher's switch_history only. Today every priority
-    switches exactly as NORMAL does, cooldown included: the semantics for
-    EMERGENCY (e.g. bypassing the cooldown) arrive in P1.5 (K14).
+    Recorded in the switcher's switch_history. Semantics (W4-06, P1.5, K14):
+    - NORMAL: refused within the switcher's cooldown (5 s) of the last switch.
+    - EMERGENCY: skips the cooldown, so a safety switch is never blocked. The
+      core uses it for the supervisor's forced H-infinity (EMERGENCY, LAND,
+      HOVER without GPS or with an untrusted position) and for the horizon
+      planner's emergency.
+    Either priority restarts the cooldown.
     """
     NORMAL = "normal"
     EMERGENCY = "emergency"

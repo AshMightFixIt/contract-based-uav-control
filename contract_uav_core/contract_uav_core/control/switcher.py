@@ -4,7 +4,10 @@ between them (moved from controllers.py, with its self-test).
 
 Time is explicit: switch_to takes the caller's current_time (the core passes
 its self.time); the switcher reads no clock of its own. switch_to also takes a
-SwitchPriority, recorded in switch_history; its semantics arrive in P1.5.
+SwitchPriority, recorded in switch_history. NORMAL obeys the 5 s cooldown;
+EMERGENCY skips it (W4-06, P1.5, K14): a safety switch is never blocked. Every
+switch, of either priority, restarts the cooldown, so a NORMAL switch (back down,
+say) within 5 s of an EMERGENCY one is still refused.
 
 Self-test: python -m contract_uav_core.control.switcher
 """
@@ -62,8 +65,9 @@ class ControllerSwitcher:
         """Switch to a different controller.
 
         current_time: the caller's time in seconds (the cooldown is measured on it).
-        priority: recorded in switch_history. It does not change the decision yet:
-            every priority obeys the same rules as NORMAL (semantics arrive in P1.5).
+        priority: recorded in switch_history. NORMAL is refused within switch_cooldown
+            of the last switch; EMERGENCY skips the cooldown (W4-06, P1.5, K14). Both
+            restart it.
         Returns True if the switch happened.
         """
         priority = SwitchPriority(priority)
@@ -75,8 +79,9 @@ class ControllerSwitcher:
         if controller_name == self.active_controller:
             return False  # Already active
         
-        # Check cooldown
-        if current_time - self.last_switch_time < self.switch_cooldown:
+        # Check cooldown: NORMAL only; an EMERGENCY switch is never blocked (K14)
+        if (priority is SwitchPriority.NORMAL
+                and current_time - self.last_switch_time < self.switch_cooldown):
             logger.debug(f"Switch blocked by cooldown ({self.switch_cooldown}s)")
             return False
         
