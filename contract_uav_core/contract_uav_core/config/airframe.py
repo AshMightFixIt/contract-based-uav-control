@@ -4,7 +4,14 @@ Airframe files: schema, validation and loader (W4-04, P0a.10).
 The files are config/airframes/<name>.yaml, installed with the package. The
 reference plant (sim/quadrotor.py) can be built from one, and the control tiers
 take one as an option (control/base.py: hover thrust and thrust limits); the
-switcher, the core and the legacy scripts do not pass one yet.
+core passes one through (AdaptiveDroneController(airframe=...), W4-06); the
+legacy scripts do not.
+
+Airframe.with_overrides(hover_thrust=...) (W4-06, T6b) returns a new validated
+Airframe with that value replaced in code, e.g. the x500 SITL's measured 0.728
+instead of the file's MPC_THR_HOVER 0.60; its provenance entry then has status
+OVERRIDE ('override') and a note naming the file's value. Files cannot use that
+status: the schema and the loader are unchanged.
 
     from contract_uav_core.config.airframe import load_airframe
     x500 = load_airframe('x500_sitl')
@@ -48,7 +55,7 @@ naming the file and the key.
 import math
 import re
 from collections import namedtuple
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Optional, Tuple, Union
@@ -65,6 +72,7 @@ _SOURCED_STATUSES = _PX4_STATUSES + ('model_sdf',)
 _NOTE_STATUSES = ('assumed', 'unknown', 'datasheet')
 _SOURCE_PREFIX = 'https://raw.githubusercontent.com/'
 UNAVAILABLE = 'unavailable'   # the status of every entry in the unavailable section
+OVERRIDE = 'override'         # the status of a value replaced in code (Airframe.with_overrides); not in files
 _VARIABLE_NAME = re.compile(r'[a-z][a-z0-9_]*\Z')
 
 AIRFRAME_DIR = Path(__file__).resolve().parent / 'airframes'
@@ -144,6 +152,32 @@ class Airframe:
     provenance: Mapping[str, Param]
     battery_v_full_cell: float
     unavailable: Mapping[str, str]
+
+    def with_overrides(self, *, hover_thrust: Optional[float] = None) -> 'Airframe':
+        """A new validated Airframe with the given values replaced (W4-06, T6b); this one is unchanged.
+
+        hover_thrust: normalised, within [min_thrust, max_thrust] of this airframe (and the schema's
+        range for the field), else AirframeError naming the range. Its provenance entry keeps the
+        unit, PX4 parameter and source, with status OVERRIDE and a note naming the replaced value.
+        None (the default) leaves it as it is.
+        """
+        if hover_thrust is None:
+            return self
+        spec, old = FIELDS['hover_thrust'], self.provenance['hover_thrust']
+        where = f"{self.name}: with_overrides(hover_thrust={hover_thrust!r})"
+        if isinstance(hover_thrust, bool) or not isinstance(hover_thrust, (int, float)):
+            raise AirframeError(f"{where}: expected a number in {spec.unit}")
+        value = float(hover_thrust)
+        low, high = max(self.min_thrust, spec.lo), min(self.max_thrust, spec.hi)
+        if not (math.isfinite(value) and low <= value <= high):
+            raise AirframeError(f"{where}: must be within [{low}, {high}] (min_thrust {self.min_thrust} "
+                                f"<= hover_thrust <= max_thrust {self.max_thrust})")
+        note = (f"override: {value} set in code (Airframe.with_overrides), replacing the file's {old.value} "
+                f"({old.status}" + (f", {old.param}" if old.param else "") + ")")
+        provenance = dict(self.provenance)
+        provenance['hover_thrust'] = Param(value=value, unit=old.unit, status=OVERRIDE, source=old.source,
+                                           note=note, param=old.param)
+        return replace(self, hover_thrust=value, provenance=MappingProxyType(provenance))
 
     @property
     def battery_pack_voltage_range(self) -> Tuple[float, float]:

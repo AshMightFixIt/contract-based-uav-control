@@ -33,6 +33,13 @@ vehicle:
     status: px4_airframe
     param: MPC_THR_HOVER
     source: https://raw.githubusercontent.com/PX4/PX4-Autopilot/v1.16.2/ROMFS/px4fmu_common/init.d-posix/airframes/4001_gz_x500#L50
+    note: >-
+      PX4's MPC_THR_HOVER for gz_x500. A PX4 SITL flight of this core through the ROS node
+      (branch Venkat_Dev, commit 25acedb, New_recording.txt) held height at a median cmd_thrust
+      of 0.728 (p10 0.723, p90 0.733; the 1058 steady-hover samples, |vz| < 0.1 m/s, z < -1 m),
+      so the true SITL hover may be 0.728. Override it without editing this file:
+      AdaptiveDroneController(airframe='x500_sitl', hover_thrust=0.728), or the ROS node
+      parameter hover_thrust (Airframe.with_overrides).
   max_thrust:
     value: 1.0
     unit: norm

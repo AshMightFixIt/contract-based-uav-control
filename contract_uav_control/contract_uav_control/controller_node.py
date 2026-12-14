@@ -61,6 +61,10 @@ class ContractControllerNode(Node):
         self.declare_parameter('takeoff_altitude', 5.0)   # metres above start (NED z = -alt)
         self.declare_parameter('auto_arm', False)         # safety: off by default
         self.declare_parameter('waypoints', [0.0, 0.0, -5.0])  # flat [x,y,z,...] NED
+        # W4-06 (T6b): the airframe file ('' = none: hover 0.5, thrust [0, 1]) and a hover-thrust
+        # override (0.0 = the airframe's, or 0.5 without one); both go to the core
+        self.declare_parameter('airframe', '')
+        self.declare_parameter('hover_thrust', 0.0)
 
         freq = self.get_parameter('control_frequency').value
         self.dt = 1.0 / float(freq)
@@ -71,7 +75,14 @@ class ContractControllerNode(Node):
         # ---- core controller ----
         AdaptiveDroneController, root = _import_core_controller()
         self.get_logger().info(f"Loaded contract-based core from: {root}")
-        self.ctrl = AdaptiveDroneController(dt=self.dt, use_horizon_planner=use_planner)
+        airframe = str(self.get_parameter('airframe').value or '').strip() or None
+        hover_thrust = float(self.get_parameter('hover_thrust').value or 0.0)
+        self.ctrl = AdaptiveDroneController(dt=self.dt, use_horizon_planner=use_planner,
+                                            airframe=airframe,
+                                            hover_thrust=hover_thrust if hover_thrust > 0.0 else None)
+        self.get_logger().info(
+            f"Hover thrust used: {self.ctrl.hover_thrust:.3f} "
+            f"({'override' if hover_thrust > 0.0 else 'airframe ' + airframe if airframe else 'default, no airframe'})")
 
         waypoints = self._parse_waypoints(self.get_parameter('waypoints').value)
         self._run_preflight(waypoints)

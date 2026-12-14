@@ -15,6 +15,8 @@ Key Innovation:
 """
 
 import math
+from dataclasses import dataclass
+
 import numpy as np
 from typing import Dict, Tuple, Optional, List
 import logging
@@ -33,7 +35,7 @@ from .conditions import ConditionsMixin
 from .switching_policy import SwitchingPolicyMixin
 from .telemetry import TelemetryMixin
 from .interfaces import SwitchPriority
-from .frames import GRAVITY
+from .frames import DEFAULT_HOVER_THRUST, GRAVITY
 # The horizon planner needs no Pacti at run time since W4-09 (it reads config/contracts.json),
 # so it is imported unconditionally (W4-06, T9: the ImportError fallback and its "Pacti not
 # available" message were stale)
@@ -41,6 +43,24 @@ from .planning.integrated_planner import IntegratedPlanner
 from .planning.horizon_planner import PlannerConfig
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ThrustLimits:
+    """The thrust model of the tiers and the safety filter without an airframe file (T6b): a hover
+    thrust within the legacy limits [0, 1]."""
+    hover_thrust: float
+    min_thrust: float = 0.0
+    max_thrust: float = 1.0
+
+    @classmethod
+    def with_hover(cls, hover_thrust: float) -> 'ThrustLimits':
+        """The legacy limits [0, 1] with this hover thrust, which must lie in (0, 1] (ValueError)."""
+        if isinstance(hover_thrust, bool) or not isinstance(hover_thrust, (int, float)) \
+                or not (math.isfinite(hover_thrust) and 0.0 < hover_thrust <= 1.0):
+            raise ValueError(f"hover_thrust must be a number in (0, 1] without an airframe (thrust "
+                             f"limits [0, 1]), got {hover_thrust!r}")
+        return cls(float(hover_thrust))
 
 
 # The largest tilt any tier commands: the MPC's arctan(max_lateral_accel / g) (control/mpc.py)
@@ -99,21 +119,41 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
 
     def __init__(self, dt: float = 0.02, use_horizon_planner: bool = True,
                  flight_log_len: Optional[int] = None, *,
-                 airframe=None, gust_limit: Optional[float] = None):
+                 airframe=None, hover_thrust: Optional[float] = None,
+                 gust_limit: Optional[float] = None):
         """
         airframe (W4-06, T6): None (default: hover thrust 0.5, thrust limits [0, 1], as before),
             a packaged airframe's name ('x500_sitl', 'dexi') or a config.airframe.Airframe. It goes
             to the three tiers (through the switcher), the safety filter, the estimator's command
             inverse (with the active tier's hover and maximum thrust) and its speed envelope
             without GPS (airframe_speed_limit), and pre_flight_check as its default airframe.
+        hover_thrust (T6b): None (default) uses the airframe's hover thrust, or 0.5 without one.
+            A value overrides it everywhere the hover is used: the three tiers, the safety filter,
+            the estimator's command inverse (through the tiers), the effort normalisation of the
+            switching signals, and pre-flight (the airframe given to it carries the override,
+            Airframe.with_overrides). It must lie within the airframe's [min_thrust, max_thrust]
+            (without one, (0, 1]), else ValueError (AirframeError with an airframe) naming the range.
+            For the x500 in PX4 SITL: 0.60 is PX4's MPC_THR_HOVER, a SITL run measured 0.728.
         gust_limit: the estimator's unseen-gust limit in m/s (ContractAwareEKF gust_limit;
             None: its default, 6 m/s). Set it from the airframe and site.
         """
         self.dt = dt
         self.time = 0.0
 
-        # The airframe (T6), resolved once: the tiers, the safety filter and pre-flight use it
+        # The airframe (T6), resolved once, with the hover-thrust override (T6b): the tiers, the
+        # safety filter and pre-flight use it. thrust_model: what the tiers and the filter are
+        # built with (the airframe, ThrustLimits for an override without one, or None: 0.5, [0, 1])
         self.airframe = resolve_airframe(airframe)
+        self.thrust_model = self.airframe
+        if hover_thrust is not None:
+            if self.airframe is not None:
+                self.airframe = self.thrust_model = self.airframe.with_overrides(hover_thrust=hover_thrust)
+            else:
+                self.thrust_model = ThrustLimits.with_hover(hover_thrust)
+        self.hover_thrust = DEFAULT_HOVER_THRUST if self.thrust_model is None else float(self.thrust_model.hover_thrust)
+        logger.info(f"Hover thrust {self.hover_thrust}"
+                    + (" (override)" if hover_thrust is not None else
+                       f" (airframe {self.airframe.name})" if self.airframe is not None else " (default)"))
 
         # Step timing, reported in the telemetry dict under 'timing' (see control_step)
         self.step_count = 0
@@ -140,7 +180,7 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
 
         # Controller switcher (PID + MPC + H-inf), with the airframe's thrust model (T6)
         logger.info("Initializing Controller Switcher...")
-        self.controller_switcher = ControllerSwitcher(dt, airframe=self.airframe)
+        self.controller_switcher = ControllerSwitcher(dt, airframe=self.thrust_model)
 
         # Flight mode supervisor
         logger.info("Initializing Flight Mode Supervisor...")
@@ -148,7 +188,7 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
 
         # CBF safety filter
         logger.info("Initializing CBF Safety Filter...")
-        self.cbf_filter = CBFSafetyFilter(airframe=self.airframe)
+        self.cbf_filter = CBFSafetyFilter(airframe=self.thrust_model)
         self.runtime_monitor = RuntimeMonitor()
 
         # Horizon planner (optional; contract bounds from config/contracts.json, no Pacti at run
