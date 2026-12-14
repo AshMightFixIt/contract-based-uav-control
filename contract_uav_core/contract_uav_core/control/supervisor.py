@@ -17,6 +17,8 @@ from typing import Dict, Tuple, List
 from enum import Enum
 import logging
 
+from ..contracts.envelope import emergency_wind_threshold
+
 logger = logging.getLogger(__name__)
 
 
@@ -58,8 +60,10 @@ class FlightModeSupervisor:
         self.landing_start_position = None
         self.landing_start_time = 0.0
 
-        # Emergency state
+        # Emergency state. The wind above which EMERGENCY starts: the planner contract set's
+        # emergency_wind_threshold() (15.0 m/s, H-infinity's limit; W4-06, T8), read once
         self.emergency_altitude = -5.0
+        self.emergency_wind = emergency_wind_threshold()
 
         # Mode transition cooldown
         self.last_transition_time = 0.0
@@ -137,7 +141,7 @@ class FlightModeSupervisor:
         if self.mode != FlightMode.EMERGENCY:
             wind = conditions.get('wind_speed', 0.0)
             disturbance = conditions.get('disturbance', 0.0)
-            if wind > 15.0 or disturbance > 5.0:
+            if wind > self.emergency_wind or disturbance > 5.0:
                 self.mode = FlightMode.EMERGENCY
                 self.emergency_altitude = min(state['position'][2] - 2.0, -5.0)
                 self.emergency_position = state['position'].copy()
