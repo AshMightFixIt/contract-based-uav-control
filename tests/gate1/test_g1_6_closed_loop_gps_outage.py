@@ -64,12 +64,15 @@ class Run:
     change it allows without a wind measurement (R2-SF-1).
     W4-06b: adapt_hover: the core's in-flight hover adaptation (B-1), off by default here. These runs
     measure the estimator through outages with the tiers' hover thrust as set (core_hover, retune):
-    adapting it would remove the very hover-thrust errors the NB-1 and H-3 cases hold on purpose."""
+    adapting it would remove the very hover-thrust errors the NB-1 and H-3 cases hold on purpose.
+    W4-06b (review R-06 SF-3): adaptive=True flies the product as it is: the switching policy unpinned,
+    the hover adaptation on, and a take-off run lifts off with command_takeoff (the take-off phase)
+    instead of command_hover."""
 
     def __init__(self, outage, *, speed=None, delay=0.0, drag=0.05, gust=None, glitch=None,
                  takeoff=False, after=20.0, seed=1, plant_hover=0.5, core_hover=None,
                  ground_z=0.0, landed_input=False, wind=None, wind_sensor=True, retune=None,
-                 gust_limit=None, adapt_hover=False):
+                 gust_limit=None, adapt_hover=False, adaptive=False):
         from contract_uav_core.core import AdaptiveDroneController
         from contract_uav_core.interfaces import AttitudeThrustCommand
         from contract_uav_core.sim.quadrotor import QuadrotorParams, QuadrotorPlant
@@ -80,7 +83,7 @@ class Run:
             # was in HOVER there, so the tiers wound up against the ground and, since T3, its effort
             # signal escalated PID -> MPC -> H-inf before arming (A-F10). The lift-off is as before: a
             # hover setpoint 5 m up at arming.
-            ctrl = AdaptiveDroneController(dt=DT, on_ground=takeoff, adapt_hover=adapt_hover)
+            ctrl = AdaptiveDroneController(dt=DT, on_ground=takeoff, adapt_hover=adapt_hover or adaptive)
             # W4-06 (T2): after a GPS-loss hover the supervisor resumes the mission 2 s after the
             # GPS returns; these runs measure the hover through the outage and the return, so it
             # holds the hover (the 80 m waypoint of the flying cases would otherwise be resumed)
@@ -96,7 +99,9 @@ class Run:
             #   H-inf held 10.4 m/s (the planner's emergency for the far waypoint, K10). Since T3 and
             #   the planner's target cap the policy keeps the PID in this calm cruise, still
             #   accelerating at 9.7 m/s at the loss: pinned to that MPC-then-H-inf sequence.
-            if takeoff:
+            if adaptive:
+                pass                                            # SF-3: the policy as it flies
+            elif takeoff:
                 ctrl._recommend_controller = lambda *args, **kwargs: 'PID'
             elif speed is not None and delay > 0:
                 leg = (95.0 - T_START) + 5.0                    # core time: 5 s into the leg
@@ -157,14 +162,18 @@ class Run:
                 if not wind_sensor:
                     del raw['wind']
                 if takeoff and k == int(round((10.0 - t_start) / DT)):
-                    ctrl.command_hover(target)                  # armed: lift off (W4-06: from IDLE)
+                    if adaptive:
+                        assert ctrl.command_takeoff(5.0)        # armed: the take-off phase (W4-06b)
+                    else:
+                        ctrl.command_hover(target)              # armed: lift off (W4-06: from IDLE)
                 if landed_input:
                     ctrl.ekf.set_landed(takeoff and t < 10.0)
                 control, tel = ctrl.control_step(raw)
                 status = ctrl.ekf.get_status()
                 sigma = np.sqrt(np.diag(ctrl.ekf.get_covariance())[0:6])
                 rows.append((t, window, s.position, s.velocity, tel['position'], tel['velocity'],
-                             tel['setpoint']['position'], status, sigma))
+                             tel['setpoint']['position'], status, sigma, tel['flight_mode'],
+                             float(control['thrust']), tel['active_controller']))
                 command = AttitudeThrustCommand.from_legacy(control)
                 if takeoff and t < 10.0:                         # disarmed: the core runs, no thrust
                     command = AttitudeThrustCommand(attitude=command.attitude, thrust=0.0)
@@ -183,6 +192,9 @@ class Run:
         self.setpoint = np.array([r[6] for r in rows])
         self.status = [r[7] for r in rows]
         self.sigma = np.array([r[8] for r in rows])
+        self.mode = [r[9] for r in rows]
+        self.thrust = np.array([r[10] for r in rows])
+        self.tier = [r[11] for r in rows]
         self.back = np.flatnonzero(self.gps & (self.t >= self.t_loss))[0]     # first step after the window
 
     def assert_honest(self):
@@ -665,3 +677,82 @@ def test_g1_6_passthrough_estimate_lost_at_takeoff_is_flagged_untrusted(epv, wit
     assert not trusted[flagged] and t[flagged] - t[lost[0]] < within
     assert not trusted[flagged:lost[-1] + 1].any()
     assert trusted[valid].all()
+
+
+# --- W4-06b (review R-06 SF-3): the product as it flies --------------------------------------------
+# The cases above pin the switching policy to the tiers their bounds were measured with (W4-06, T3)
+# and lift off with command_hover. These fly the adaptive core unpinned (adaptive=True: the policy
+# as it is, the hover adaptation on, the take-off with command_takeoff), with bounds on the outcome.
+
+def test_g1_6_adaptive_cruise_outage_stops_and_is_flagged():
+    """G1.6 (W4-06b, SF-3): the steady cruise toward the far waypoint, unpinned: the policy keeps the
+    PID in this calm leg (9.67 m/s at the loss; the pinned MPC-then-H-inf run flies 10.4), a 20 s
+    outage. The H-inf is forced at the loss and the HOVER brakes and holds: the vehicle stops within
+    17.5 m of where GPS was lost (bound 20), 0.31 m/s at the end of the outage (bound 0.6), never
+    below 4.6 m (no ground contact; bound 1 m), |vz| at most 0.07 m/s (bound 1); position_trusted
+    drops 3.62 s after the loss at a 1.31 m error (bound 2.0), within 3 sigma (0.13 / 0.18). OBSERVED."""
+    run = Run(20.0, speed=3.0, delay=6.0, adaptive=True)
+    lost = np.flatnonzero(run.lost)
+    v = np.linalg.norm(run.true_vel[:, 0:2], axis=1)
+    assert v[lost[0]] > 9.0 and run.tier[lost[0]] == 'Hinf' and run.tier[lost[0] - 1] != 'Hinf'
+    assert run.displacement_from_loss() < 20.0 and v[lost[-1]] < 0.6
+    assert np.min(-run.true_pos[lost, 2]) > 1.0
+    assert np.max(np.abs(run.true_vel[lost, 2])) < 1.0
+    flagged = next(k for k in lost if not run.status[k]['position_trusted'])
+    assert np.linalg.norm(run.est_pos[flagged] - run.true_pos[flagged]) < 2.0
+    run.assert_honest()
+
+
+@pytest.mark.parametrize("plant, core, contact", [(0.5, None, 0.78), (0.6, None, 0.64), (0.5, 0.6, 0.76)])
+def test_g1_6_adaptive_takeoff_outage_lands_open_loop(plant, core, contact):
+    """G1.6 (W4-06b, SF-3, B-2 b): the take-off from the ground with command_takeoff (the take-off
+    phase), the policy unpinned, GPS lost 2 s after arming for 8 s, with the plant's hover at the
+    core's, 20 % above it, and 17 % below it. The loss is in TAKEOFF, so the take-off lands open loop
+    on the thrust measured before it: at most 1.2 m above the height at the loss, one ground contact at
+    `contact` m/s (bound 1.0), LANDED with thrust 0 by the end (once the GPS is back, on the measured
+    height), within 3 sigma, and position_trusted drops before a 5 m error (OBSERVED 0.08 / 4.61 /
+    3.33 m: the open-loop landing does not use the dead-reckoned estimate, which runs off by up to 31 m;
+    the flag only says so)."""
+    run = Run(8.0, takeoff=True, plant_hover=plant, core_hover=core, adaptive=True)
+    lost = np.flatnonzero(run.lost)
+    k = lost[0]
+    assert run.mode[k - 1] == 'takeoff' and run.mode[k] == 'land'
+    height = run.ground_z - run.true_pos[:, 2]
+    assert np.max(height[k:]) - height[k] < 1.2
+    contacts = [i for i in range(k, len(height)) if height[i] <= 1e-9 < height[i - 1]]
+    assert len(contacts) == 1 and run.true_vel[contacts[0] - 1, 2] == pytest.approx(contact, abs=0.15)
+    assert run.true_vel[contacts[0] - 1, 2] < 1.0
+    assert run.mode[-1] == 'landed' and run.thrust[-1] == 0.0
+    flagged = next(i for i in lost if not run.status[i]['position_trusted'])
+    assert np.linalg.norm(run.est_pos[flagged] - run.true_pos[flagged]) < 5.0
+    run.assert_honest()
+
+
+def test_g1_6_adaptive_gust_in_hover_is_flagged_and_the_vehicle_returns():
+    """G1.6 (W4-06b, SF-3): hovering, unpinned, a 6 m/s gust 1 s into an 8 s outage (the wind sensor
+    reports it; the learned bias does not know it). The vehicle drifts with the air (12.9 m), but never
+    below 4.9 m and with |vz| = 0.00 m/s (bounds 1 m, 1 m/s); position_trusted drops 2.88 s after the
+    loss at a 1.34 m error (bound 2.0), within 3 sigma (0.35 / 0.53); after the return (a reset) it is
+    back within 0.5 m of the hover point 11.4 s later (bound 13; the reset reaction, T2). OBSERVED."""
+    run = Run(8.0, gust=(6.0, 0.0, 0.0), adaptive=True)
+    lost = np.flatnonzero(run.lost)
+    assert np.min(-run.true_pos[lost, 2]) > 1.0
+    assert np.max(np.abs(run.true_vel[lost, 2])) < 1.0
+    flagged = next(k for k in lost if not run.status[k]['position_trusted'])
+    assert np.linalg.norm(run.est_pos[flagged] - run.true_pos[flagged]) < 2.0
+    run.assert_honest()
+    assert run.settled_after_return() <= 13.0
+
+
+def test_g1_6_adaptive_cross_gust_in_cruise_is_flagged():
+    """G1.6 (W4-06b, SF-3): the 9.67 m/s cruise unpinned, a 5 m/s cross gust 1 s into a 20 s outage.
+    No ground contact (lowest 4.65 m), |vz| at most 0.07 m/s; position_trusted drops 2.84 s after the
+    loss at a 2.04 m error (bound 2.5; the pinned run, 1.65 m against 2.0), within 3 sigma (0.47 /
+    0.55). OBSERVED."""
+    run = Run(20.0, speed=3.0, delay=6.0, gust=(0.0, 5.0, 0.0), adaptive=True)
+    lost = np.flatnonzero(run.lost)
+    assert np.min(-run.true_pos[lost, 2]) > 1.0
+    assert np.max(np.abs(run.true_vel[lost, 2])) < 1.0
+    flagged = next(k for k in lost if not run.status[k]['position_trusted'])
+    assert np.linalg.norm(run.est_pos[flagged] - run.true_pos[flagged]) < 2.5
+    run.assert_honest()
