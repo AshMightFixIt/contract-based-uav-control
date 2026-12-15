@@ -117,11 +117,45 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
     # range at most (_planner_target). The benchmarks' waypoints are at most 14.1 m apart.
     PLANNER_TARGET_RANGE = 15.0  # m, the planner's max_reasonable_distance
 
+    # In-flight hover-thrust adaptation (W4-06b, B-1; adapt_hover). The estimator learns the
+    # vertical acceleration its command model misses (command_bias z, NED, b). The model takes the
+    # tiers' hover thrust h: a = g (1 - T / h). The vehicle's true hover thrust h_true gives
+    # a = g (1 - T / h_true), so in steady hover (a = 0, T = h_true) b = 0 - g (1 - h_true / h),
+    # that is b = (h_true / h - 1) g and
+    #     h_true = h (1 + b / g).
+    # The core moves the tiers' and the safety filter's hover thrust toward h (1 + b / g) and gives
+    # the estimator the new value (ContractAwareEKF.set_hover_thrust, W4-08b H-3), which shifts b to
+    # (g + b) h / h_new - g: the target h (1 + b / g) is unchanged by the move (h_new (1 + b' / g) =
+    # h (1 + b / g)), so the loop converges on it and nothing is counted twice. PX4's hover-thrust
+    # estimator (mc_hover_thrust_estimator) does the same from the vertical acceleration.
+    # - Only in near-steady airborne flight with the height measured: TRACK, HOVER, or TAKEOFF once
+    #   its ramp is done; the GPS contract met, the position trusted, the GPS height fused in this
+    #   update, the estimator's bias_learned and its vertical bias learned in this very update
+    #   (GPS velocity, |v_z| < 2 m/s, not landed), and |v_z| < HOVER_ADAPT_SPEED: the relation holds
+    #   in hover, where T = h_true, and the bias is a 1 s average. (A thrust law other than the
+    #   model's reads as a hover error wherever T is not the hover: the benchmarks' legacy plants,
+    #   8 m/s^2 per unit of thrust instead of g / h and no tilt loss, move it 0.43-0.57.) Never on the
+    #   ground, during the take-off ramp, without GPS, in LAND (near the ground's reaction) or the
+    #   open-loop landing, or in EMERGENCY.
+    # - Rate: at most HOVER_ADAPT_RATE x the configured value per second (x500: 0.03 /s, so the
+    #   SITL's 0.60 -> 0.728 takes about 4 s). The bias it follows is a 1 s observer, noisy step to
+    #   step; the limit keeps the thrust change smooth for the vertical loop (a tier's steady
+    #   height offset is 10-20 m per unit of hover error: 0.3-0.6 m/s of drift at this rate) and
+    #   bounds what noise or a gust can do in a second.
+    # - Bounds: within HOVER_ADAPT_RANGE of the configured value, (1 -+ 0.5) x, the hover error the
+    #   estimator itself is built to learn (BIAS_LIMIT_Z = 0.5 g); a larger one is a wrong
+    #   configuration, not a battery sag or a payload, and must not be learned from a ground contact
+    #   or a stuck rotor. And within the airframe's [min_thrust, max_thrust] (PX4's MPC_THR_MIN /
+    #   MPC_THR_MAX), which the tiers require of a hover thrust.
+    HOVER_ADAPT_RATE = 0.05     # x the configured hover thrust, per second
+    HOVER_ADAPT_RANGE = 0.5     # the adapted value stays within (1 -+ this) x the configured one
+    HOVER_ADAPT_SPEED = 0.5     # m/s: |v_z| below which the vertical flight counts as near-steady
+
     def __init__(self, dt: float = 0.02, use_horizon_planner: bool = True,
                  flight_log_len: Optional[int] = None, *,
                  airframe=None, hover_thrust: Optional[float] = None,
                  gust_limit: Optional[float] = None, on_ground: bool = False,
-                 estimator_mode: str = 'fusion'):
+                 estimator_mode: str = 'fusion', adapt_hover: bool = True):
         """
         airframe (W4-06, T6): None (default: hover thrust 0.5, thrust limits [0, 1], as before),
             a packaged airframe's name ('x500_sitl', 'dexi') or a config.airframe.Airframe. It goes
@@ -144,6 +178,12 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         An untrusted position (the estimator's position_trusted) counts as a GPS loss for the
         supervisor and the switching policy (T7): HOVER with H-inf at EMERGENCY priority, and the
         T2 time limit.
+        adapt_hover (W4-06b, B-1): True (default) learns the vehicle's hover thrust in flight
+            (HOVER_ADAPT_*), so the configured one (hover_thrust, the airframe's, or 0.5) is only
+            the starting guess; get_status()['hover_thrust'] is the value in use. False keeps the
+            configured value for the whole flight, as before.
+        hover_thrust attribute: the configured value; the tiers', the filter's and the estimator's
+            follow the adaptation.
         """
         self.dt = dt
         self.time = 0.0
@@ -228,6 +268,16 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         # thrust demand of a tier, for the effort signal (T3)
         self._prev_tracking_error = None
         self._last_thrust_demand = self.hover_thrust
+
+        # In-flight hover adaptation (B-1): on or off, its bounds, whether it moved this step, and
+        # the estimator's vertical learning time at the last step (learned in this update when it grows)
+        self.adapt_hover = bool(adapt_hover)
+        limits = self.thrust_model if self.thrust_model is not None else ThrustLimits(self.hover_thrust)
+        self.hover_adapt_bounds = (
+            max(float(limits.min_thrust), (1.0 - self.HOVER_ADAPT_RANGE) * self.hover_thrust, 1e-3),
+            min(float(limits.max_thrust), (1.0 + self.HOVER_ADAPT_RANGE) * self.hover_thrust))
+        self.hover_adapting = False
+        self._vertical_learned_time = 0.0
 
         # Data logging. flight_log_len: None keeps every step (a list), N > 0 the
         # newest N (a deque), 0 none (telemetry.py; W4-07, A-R4)
@@ -371,9 +421,10 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         )
 
         # 8. Supervisor: get setpoint + controller choice
+        estimator_status = self.ekf.get_status()
         setpoint, controller_name = self.supervisor.update(
             state_dict, system_conditions, recommended, gps_ok, self.time,
-            estimator_status=self.ekf.get_status()
+            estimator_status=estimator_status
         )
         mode = self.supervisor.get_mode()
         on_the_ground = self.supervisor.on_the_ground()
@@ -382,6 +433,9 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
             for tier in self.controller_switcher.controllers.values():
                 tier.reset()
         self._last_mode = mode
+
+        # 8a. In-flight hover adaptation (W4-06b, B-1), before any tier computes this step
+        self._adapt_hover_thrust(state_dict, gps_ok, mode, estimator_status)
 
         # 8. Switch controller if needed. The supervisor's forced H-inf and the planner's
         # emergency switch at EMERGENCY priority, which skips the switcher's cooldown (W4-06,
@@ -489,6 +543,50 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         return {'thrust': 0.0, 'torques': np.zeros(3),
                 'desired_attitude': np.array([0.0, 0.0, float(state['attitude'][2])]),
                 'desired_rates': np.zeros(3)}
+
+    def current_hover_thrust(self) -> float:
+        """The hover thrust in use: the active tier's (all three are kept equal by the adaptation)."""
+        return float(self.controller_switcher.controllers[
+            self.controller_switcher.get_active_controller()].hover_thrust)
+
+    def _adapt_hover_thrust(self, state: Dict[str, np.ndarray], gps_ok: bool, mode: FlightMode,
+                            status: Dict) -> bool:
+        """One step of the in-flight hover adaptation (HOVER_ADAPT_*); True if it ran this step."""
+        learned_time = float(status['bias_learned_time'][1])
+        learned_now = learned_time > self._vertical_learned_time
+        self._vertical_learned_time = learned_time
+        self.hover_adapting = False
+        steady = abs(float(state['velocity'][2])) < self.HOVER_ADAPT_SPEED
+        supervisor = self.supervisor
+        flying = (mode in (FlightMode.TRACK, FlightMode.HOVER)
+                  or (mode == FlightMode.TAKEOFF and supervisor.takeoff_ramp_done() and not supervisor.landed))
+        if not (self.adapt_hover and flying and supervisor.blind_landing is None and gps_ok
+                and status['position_trusted'] and status['bias_learned'] and learned_now
+                and 2 in status['fused'].get('gps_position', ()) and steady):
+            return False
+        hover = self.current_hover_thrust()
+        target = hover * (1.0 + float(status['command_bias'][2]) / GRAVITY)
+        step = self.HOVER_ADAPT_RATE * self.hover_thrust * self.dt
+        low, high = self.hover_adapt_bounds
+        new = min(max(hover + min(max(target - hover, -step), step), low), high)
+        self.hover_adapting = True
+        if new != hover:
+            self.controller_switcher.set_hover_thrust(new)
+            self.cbf_filter.set_hover_thrust(new)
+            self.ekf.set_hover_thrust(new)
+        return True
+
+    def get_status(self) -> Dict:
+        """The core's status (W4-06b): the supervisor's (mode, waypoints_reached, mission_complete,
+        hover_reason, landed, ...) and the hover thrust: 'hover_thrust' the value in use (adapted in
+        flight with adapt_hover), 'hover_thrust_configured' the starting value, 'adapt_hover' and
+        'hover_adapting' (the adaptation ran on the last step)."""
+        status = self.supervisor.get_status()
+        status.update({'hover_thrust': self.current_hover_thrust(),
+                       'hover_thrust_configured': self.hover_thrust,
+                       'adapt_hover': self.adapt_hover,
+                       'hover_adapting': self.hover_adapting})
+        return status
 
     def _planner_target(self, position: np.ndarray, target: np.ndarray) -> np.ndarray:
         """The target the core shows the horizon planner: the setpoint, moved toward the vehicle so

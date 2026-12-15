@@ -32,12 +32,14 @@ GOOD = {'gps_satellites': 12.0, 'gps_hdop': 0.8, 'imu_temperature': 25.0, 'imu_c
 class Flight:
     """One closed-loop flight. ground_z: the ground's z (a roof at -3). plant_hover / core_hover: the
     plant's and the core's hover thrust (None: the airframe's 0.60). gps_loss: (seconds after the
-    take-off command, duration). land: command_land once mission_complete. bias_time: the
-    estimator's BIAS_LEARNED_TIME, if changed. Per step: t, mode, thrust sent, true position and
-    velocity, CBF intervened, the estimator's status, the supervisor's status, the GPS flag."""
+    take-off command, duration). land: command_land land_after s after mission_complete. bias_time: the
+    estimator's BIAS_LEARNED_TIME, if changed. adapt_hover: the core's in-flight hover adaptation
+    (W4-06b). Per step: t, mode, thrust sent, true position and velocity, CBF intervened, the
+    estimator's status, the core's status (the supervisor's plus the hover thrust), the GPS flag,
+    the estimator's landed input, the setpoint position."""
 
     def __init__(self, seconds=45.0, ground_z=0.0, plant_hover=0.6, core_hover=None, gps_loss=None,
-                 land=True, bias_time=None, waypoints=WAYPOINTS):
+                 land=True, bias_time=None, waypoints=WAYPOINTS, adapt_hover=True, land_after=0.0):
         from contract_uav_core.config.airframe import load_airframe
         from contract_uav_core.core import AdaptiveDroneController
         from contract_uav_core.interfaces import AttitudeThrustCommand
@@ -45,7 +47,8 @@ class Flight:
         x500 = load_airframe('x500_sitl')
         logging.disable(logging.WARNING)
         try:
-            ctrl = AdaptiveDroneController(dt=DT, airframe='x500_sitl', hover_thrust=core_hover, on_ground=True)
+            ctrl = AdaptiveDroneController(dt=DT, airframe='x500_sitl', hover_thrust=core_hover, on_ground=True,
+                                           adapt_hover=adapt_hover)
             if bias_time is not None:
                 ctrl.ekf.BIAS_LEARNED_TIME = bias_time
             wps = [w + np.array([0.0, 0.0, ground_z]) for w in waypoints]
@@ -56,7 +59,7 @@ class Flight:
             rng = np.random.default_rng(11)
             s = plant.state
             self.rows = []
-            landing = False
+            landing, complete = False, None
             for k in range(int(round(seconds / DT))):
                 t = k * DT
                 if k == int(round(T_ARM / DT)):
@@ -71,13 +74,15 @@ class Flight:
                        'battery': {'voltage': 15.6}, 'motors': {'temperature': 30.0},
                        'wind': {'speed': 0.5, 'direction': 0.0}}
                 control, tel = ctrl.control_step(raw)
-                status, sup = ctrl.ekf.get_status(), ctrl.supervisor.get_status()
-                if land and sup['mission_complete'] and not landing:
+                status, sup = ctrl.ekf.get_status(), ctrl.get_status()
+                if sup['mission_complete'] and complete is None:
+                    complete = t
+                if land and complete is not None and t >= complete + land_after - 1e-9 and not landing:
                     ctrl.command_land()
                     landing = True
                 self.rows.append((t, tel['flight_mode'], float(control['thrust']), s.position.copy(),
                                   s.velocity.copy(), tel['cbf_intervened'], status, sup, gps,
-                                  ctrl.ekf._landed))
+                                  ctrl.ekf._landed, np.array(tel['setpoint']['position'])))
                 s = plant.step(AttitudeThrustCommand.from_legacy(control), DT)
         finally:
             logging.disable(logging.NOTSET)
@@ -218,3 +223,102 @@ def test_g1_3_gps_loss_during_takeoff_after_the_bias_is_learned_hovers():
     assert lost.rows[k][6]['bias_learned'] and lost.mode[k] == 'hover'
     window = slice(k, k + int(round(8.0 / DT)))
     assert np.max(np.abs(lost.z[window] - lost.z[k])) < 1.0
+
+
+# --- W4-06b (B-1): a hover-thrust error, learned in flight ------------------------------------------
+
+HOVER_ERRORS = [(0.728, 0.6, 13.1), (0.6, 0.728, 10.7), (0.66, 0.6, 0.0)]
+
+
+@pytest.mark.parametrize('plant, core, settled', HOVER_ERRORS)
+def test_g1_3_a_hover_thrust_error_is_learned_in_flight_and_the_flight_completes(plant, core, settled):
+    """G1.3 (W4-06b, B-1): the whole flight with the plant's hover thrust 10-21 % off the core's (the
+    x500 SITL's 0.728 against the file's 0.60, the reverse, and 0.66). Before (17c8294) the take-off
+    never ended (3.00, 6.22 and 4.35 m, TAKEOFF for the whole minute: the tiers' steady offset
+    against the 0.3 m test). Now the core learns the hover thrust in flight (adapt_hover): it
+    converges on the plant's within 0.01, the take-off ends, the height error in TRACK and HOVER
+    stays below 0.3 m from 15 s after the take-off command (last above it: `settled` s after the
+    command, OBSERVED), both waypoints are reached, and, 10 s of HOVER later, the vehicle touches
+    down once below 0.5 m/s (measured 0.19 m/s), LANDED, thrust 0."""
+    flight = Flight(seconds=60.0, plant_hover=plant, core_hover=core, land_after=10.0)
+    k_track = flight.first('track')
+    assert flight.rows[k_track][6]['bias_learned']
+    assert flight.rows[-1][7]['hover_thrust'] == pytest.approx(plant, abs=0.01)
+    assert flight.rows[-1][7]['hover_thrust_configured'] == core
+    late = [i for i, m in enumerate(flight.mode) if m in ('track', 'hover') and flight.t[i] >= T_ARM + 15.0]
+    assert late and all(abs(flight.rows[i][3][2] - flight.rows[i][10][2]) < 0.3 for i in late)
+    assert any(r[7]['mission_complete'] and r[7]['waypoints_reached'] == 2 for r in flight.rows)
+    contacts = [i for i in flight.contacts() if i > k_track]
+    assert len(contacts) == 1 and 0.0 < flight.vz[contacts[0] - 1] < 0.5
+    assert flight.rows[-1][1] == 'landed' and flight.thrust[-1] == 0.0
+
+
+def test_g1_3_without_the_adaptation_the_takeoff_still_ends_with_the_offset():
+    """G1.3 (W4-06b, B-1 a): adapt_hover=False, plant 0.728 / core 0.60. The tiers hold about 2 m low
+    (no vertical integrator), so the take-off ends once its ramp is done, the bias learned and the
+    vertical speed settled below 0.2 m/s for 1 s within the band (2.5 m of the 5 m height), not
+    within 0.3 m; the mission is flown at the offset and completes, and the vehicle lands. The
+    hover thrust in use stays the configured 0.60 throughout."""
+    flight = Flight(seconds=50.0, plant_hover=0.728, core_hover=0.6, adapt_hover=False)
+    k_track = flight.first('track')
+    assert 0.3 < abs(flight.z[k_track] + 5.0) < 2.5
+    assert abs(flight.vz[k_track]) < 0.2 and flight.rows[k_track][6]['bias_learned']
+    assert all(r[7]['hover_thrust'] == 0.6 and not r[7]['hover_adapting'] for r in flight.rows)
+    assert any(r[7]['mission_complete'] for r in flight.rows)
+    assert flight.rows[-1][1] == 'landed' and flight.thrust[-1] == 0.0
+
+
+def test_g1_3_the_hover_thrust_adapts_only_in_steady_flight_with_gps():
+    """G1.3 (W4-06b, B-1): plant 0.728 / core 0.60, the GPS lost for 6 s once the mission is flying
+    (12 s after the take-off command). The adaptation never runs on the ground (IDLE, LANDED),
+    during the take-off ramp, in the landing, or while the GPS is lost; the hover thrust in use is
+    constant through the outage; and it changes by at most HOVER_ADAPT_RATE x 0.60 per second
+    (0.0006 per step), within its bounds."""
+    flight = Flight(seconds=60.0, plant_hover=0.728, core_hover=0.6, gps_loss=(12.0, 6.0))
+    ctrl = flight.ctrl
+    hover = np.array([r[7]['hover_thrust'] for r in flight.rows])
+    adapting = [r[7]['hover_adapting'] for r in flight.rows]
+    ramp_end = next(i for i in range(1, len(flight.rows)) if flight.mode[i] == 'takeoff'
+                    and flight.mode[i - 1] == 'takeoff' and flight.rows[i][10][2] == flight.rows[i - 1][10][2]
+                    and flight.t[i] > T_ARM + 1.0)                      # the ramp's setpoint stops
+    assert not any(adapting[:ramp_end])                                   # IDLE and the ramp
+    for i, (m, r) in enumerate(zip(flight.mode, flight.rows)):
+        if m in ('idle', 'landed', 'land') or not r[8]:
+            assert not adapting[i], (flight.t[i], m)
+    lost = [i for i, r in enumerate(flight.rows) if not r[8]]
+    assert lost and np.all(hover[lost] == hover[lost[0] - 1])
+    assert any(adapting) and np.max(np.abs(np.diff(hover))) <= ctrl.HOVER_ADAPT_RATE * 0.6 * DT + 1e-12
+    low, high = ctrl.hover_adapt_bounds
+    assert (low, high) == pytest.approx((0.3, 0.9)) and np.all((hover >= low) & (hover <= high))
+
+
+def test_g1_3_the_adapted_hover_thrust_is_bounded_around_the_configured_value(monkeypatch):
+    """G1.3 (W4-06b, B-1): the adapted value stays within HOVER_ADAPT_RANGE of the configured one,
+    +-50 % (the hover error the estimator is built to learn, BIAS_LIMIT_Z = 0.5 g), and within the
+    airframe's thrust limits: x500 told 0.60, [0.3, 0.9]; told 0.45, [0.225, 0.675]; the DEXI's 0.22,
+    [0.11, 0.33]. Closed loop with the range narrowed to +-10 % (plant 0.728, core 0.60): the hover
+    thrust in use rises to 0.66 and stops there."""
+    from contract_uav_core.core import AdaptiveDroneController
+    assert AdaptiveDroneController(dt=DT, airframe='x500_sitl').hover_adapt_bounds == pytest.approx((0.3, 0.9))
+    assert AdaptiveDroneController(dt=DT, airframe='x500_sitl', hover_thrust=0.45).hover_adapt_bounds == \
+        pytest.approx((0.225, 0.675))
+    assert AdaptiveDroneController(dt=DT, airframe='dexi').hover_adapt_bounds == pytest.approx((0.11, 0.33))
+    monkeypatch.setattr(AdaptiveDroneController, 'HOVER_ADAPT_RANGE', 0.1)
+    flight = Flight(seconds=30.0, plant_hover=0.728, core_hover=0.6, land=False)
+    hover = np.array([r[7]['hover_thrust'] for r in flight.rows])
+    assert hover.max() == pytest.approx(0.66) and hover[-1] == pytest.approx(0.66)
+
+
+def test_g1_3_no_adaptation_during_the_takeoff_ramp(monkeypatch):
+    """G1.3 (W4-06b, B-1): the take-off ramp slowed to 0.4 m/s (below HOVER_ADAPT_SPEED) and the
+    estimator's BIAS_LEARNED_TIME cut to 1 s, so the bias is learned and the climb near-steady well
+    before the ramp reaches 5 m (12.5 s): still no adaptation until the ramp is done, then it runs."""
+    from contract_uav_core.control.supervisor import FlightModeSupervisor
+    monkeypatch.setattr(FlightModeSupervisor, 'TAKEOFF_SPEED', 0.4)
+    flight = Flight(seconds=22.0, land=False, bias_time=1.0)
+    ramp = [i for i, r in enumerate(flight.rows) if r[1] == 'takeoff' and r[10][2] > -5.0 + 0.05]
+    assert flight.t[ramp[-1]] > T_ARM + 12.0
+    learned = [i for i in ramp if flight.rows[i][6]['bias_learned'] and abs(flight.vz[i]) < 0.5]
+    assert len(learned) > 200                                      # > 4 s where the other gates allow it
+    assert not any(flight.rows[i][7]['hover_adapting'] for i in ramp)
+    assert any(r[7]['hover_adapting'] for r in flight.rows[ramp[-1]:])

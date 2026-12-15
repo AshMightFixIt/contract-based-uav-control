@@ -10,11 +10,14 @@ Venkat_Dev, commit 25acedb). So it is a parameter:
 - The ROS node's parameters airframe ('' = none) and hover_thrust (0.0 = not set).
 
 Closed loop (each tier forced, the x500 plant hovering at 0.728, 30 s at 5 m, OBSERVED): told
-0.728 every tier holds 5.00 m (peak-to-peak 0.01 m over the last 10 s). Told the file's 0.60 they
-sit low: PID 1.33 m, MPC 2.55 m, H-inf 2.13 m (mean of the last 10 s). The estimator learns the
-error exactly (vertical command bias +2.09 m/s^2 = (0.728 / 0.6 - 1) g), but no controller uses
-it, and no integrator removes the offset: the PID integrates its z error but its thrust law is
-P and D only, the MPC has no integrator, and the H-inf's vertical integral gain is 0.
+0.728 every tier holds 5.00 m (peak-to-peak 0.01 m over the last 10 s). Told the file's 0.60 with
+adapt_hover=False they sit low: PID 1.33 m, MPC 2.55 m, H-inf 2.13 m (mean of the last 10 s). The
+estimator learns the error exactly (vertical command bias +2.09 m/s^2 = (0.728 / 0.6 - 1) g), but
+no controller uses it, and no integrator removes the offset: the PID integrates its z error but its
+thrust law is P and D only, the MPC has no integrator, and the H-inf's vertical integral gain is 0.
+W4-06b (B-1, the user's decision "learn it in flight"): with adapt_hover=True, the default, the core
+turns that learned bias into the hover thrust, h (1 + b / g), so the configured value is only a
+starting guess: told 0.60, every tier converges to 5.00 m and the hover thrust to 0.728.
 """
 from __future__ import annotations
 
@@ -124,9 +127,10 @@ def test_an_invalid_value_is_refused_naming_the_range(airframe, value, fragment)
     assert fragment in str(info.value)
 
 
-def fly_forced_tier(tier, core_hover, plant_hover=0.728, seconds=30.0):
-    """The core (x500_sitl, hover_thrust=core_hover) with `tier` forced, 5 m hover on the x500 plant
-    whose hover thrust is plant_hover. Returns the true z per step and the learned vertical bias."""
+def fly_forced_tier(tier, core_hover, plant_hover=0.728, seconds=30.0, adapt_hover=True):
+    """The core (x500_sitl, hover_thrust=core_hover, adapt_hover) with `tier` forced, 5 m hover on the
+    x500 plant whose hover thrust is plant_hover. Returns the true z per step, the learned vertical
+    bias and the hover thrust in use at the end."""
     from contract_uav_core.config.airframe import load_airframe
     from contract_uav_core.core import AdaptiveDroneController
     from contract_uav_core.interfaces import AttitudeThrustCommand
@@ -134,7 +138,8 @@ def fly_forced_tier(tier, core_hover, plant_hover=0.728, seconds=30.0):
     x500 = load_airframe('x500_sitl')
     logging.disable(logging.WARNING)
     try:
-        ctrl = AdaptiveDroneController(dt=DT, airframe='x500_sitl', hover_thrust=core_hover)
+        ctrl = AdaptiveDroneController(dt=DT, airframe='x500_sitl', hover_thrust=core_hover,
+                                       adapt_hover=adapt_hover)
         assert ctrl.pre_flight_check(GOOD, {'target_position': TARGET, 'waypoints': [TARGET]})[0]
         ctrl.start_mission()
         switcher = ctrl.controller_switcher
@@ -159,19 +164,33 @@ def fly_forced_tier(tier, core_hover, plant_hover=0.728, seconds=30.0):
             z.append(state.position[2])
     finally:
         logging.disable(logging.NOTSET)
-    return np.array(z), float(ctrl.ekf.get_status()['command_bias'][2])
+    return np.array(z), float(ctrl.ekf.get_status()['command_bias'][2]), ctrl.get_status()['hover_thrust']
 
 
 @pytest.mark.parametrize('tier, low', [('PID', 1.33), ('MPC', 2.55), ('Hinf', 2.13)])
 def test_each_tier_holds_5_m_when_told_the_plants_hover_thrust(tier, low):
     """T6b closed loop: plant hover 0.728. Told 0.728, each tier holds 5 m within 0.05 m over the last
-    10 s. Told 0.60 it sits `low` m low (+-0.1 m): the estimator learns the error (+2.09 m/s^2) but
-    nothing feeds it to the tiers, and no integrator removes it (module docstring)."""
-    z, bias = fly_forced_tier(tier, 0.728)
-    assert np.max(np.abs(z[-500:] + 5.0)) < 0.05 and abs(bias) < 0.1
-    z, bias = fly_forced_tier(tier, 0.60)
+    10 s. Told 0.60 without the adaptation (adapt_hover=False) it sits `low` m low (+-0.1 m): the
+    estimator learns the error (+2.09 m/s^2) but nothing feeds it to the tiers, and no integrator
+    removes it (module docstring)."""
+    z, bias, hover = fly_forced_tier(tier, 0.728, adapt_hover=False)
+    assert np.max(np.abs(z[-500:] + 5.0)) < 0.05 and abs(bias) < 0.1 and hover == 0.728
+    z, bias, hover = fly_forced_tier(tier, 0.60, adapt_hover=False)
     assert np.mean(z[-500:]) + 5.0 == pytest.approx(low, abs=0.1)
-    assert bias == pytest.approx((0.728 / 0.6 - 1.0) * 9.81, abs=0.1)
+    assert bias == pytest.approx((0.728 / 0.6 - 1.0) * 9.81, abs=0.1) and hover == 0.6
+
+
+@pytest.mark.parametrize('tier', ['PID', 'MPC', 'Hinf'])
+def test_each_tier_converges_to_5_m_when_the_hover_thrust_is_learned_in_flight(tier):
+    """W4-06b (B-1): plant hover 0.728, the core told the file's 0.60, adapt_hover on (the default).
+    The hover thrust in use converges on the plant's (0.728 +- 0.01) and every tier holds 5.00 m
+    +- 0.3 over the last 10 s (OBSERVED: within 0.007 / 0.014 / 0.012 m for PID / MPC / H-inf, and
+    within 0.3 m from 8.3 / 10.9 / 10.4 s on); the learned bias is then near 0 (0.000), since the
+    estimator's bias shifts with each change of the hover thrust (set_hover_thrust)."""
+    z, bias, hover = fly_forced_tier(tier, 0.60)
+    assert hover == pytest.approx(0.728, abs=0.01)
+    assert np.max(np.abs(z[-500:] + 5.0)) < 0.3
+    assert abs(bias) < 0.2
 
 
 NODE_RUN = r'''

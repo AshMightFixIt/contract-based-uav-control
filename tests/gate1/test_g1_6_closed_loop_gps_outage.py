@@ -61,12 +61,15 @@ class Run:
     sensors (SF-3).
     retune: (t, hover): the tiers' hover thrust is set to `hover` at time t, a tuning in flight (H-3).
     W4-08b round 3: gust_limit: the estimator's set_gust_limit() (None: its default, 6 m/s), the wind
-    change it allows without a wind measurement (R2-SF-1)."""
+    change it allows without a wind measurement (R2-SF-1).
+    W4-06b: adapt_hover: the core's in-flight hover adaptation (B-1), off by default here. These runs
+    measure the estimator through outages with the tiers' hover thrust as set (core_hover, retune):
+    adapting it would remove the very hover-thrust errors the NB-1 and H-3 cases hold on purpose."""
 
     def __init__(self, outage, *, speed=None, delay=0.0, drag=0.05, gust=None, glitch=None,
                  takeoff=False, after=20.0, seed=1, plant_hover=0.5, core_hover=None,
                  ground_z=0.0, landed_input=False, wind=None, wind_sensor=True, retune=None,
-                 gust_limit=None):
+                 gust_limit=None, adapt_hover=False):
         from contract_uav_core.core import AdaptiveDroneController
         from contract_uav_core.interfaces import AttitudeThrustCommand
         from contract_uav_core.sim.quadrotor import QuadrotorParams, QuadrotorPlant
@@ -77,7 +80,7 @@ class Run:
             # was in HOVER there, so the tiers wound up against the ground and, since T3, its effort
             # signal escalated PID -> MPC -> H-inf before arming (A-F10). The lift-off is as before: a
             # hover setpoint 5 m up at arming.
-            ctrl = AdaptiveDroneController(dt=DT, on_ground=takeoff)
+            ctrl = AdaptiveDroneController(dt=DT, on_ground=takeoff, adapt_hover=adapt_hover)
             # W4-06 (T2): after a GPS-loss hover the supervisor resumes the mission 2 s after the
             # GPS returns; these runs measure the hover through the outage and the return, so it
             # holds the hover (the 80 m waypoint of the flying cases would otherwise be resumed)

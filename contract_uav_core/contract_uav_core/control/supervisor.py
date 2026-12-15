@@ -10,7 +10,8 @@ Flight Modes (the phases of a whole flight, W4-06 T1):
   sends thrust 0 and level attitude and runs no tier.
 - TAKEOFF: climb from the ground to the take-off height (command_takeoff), the
   setpoint ramped at TAKEOFF_SPEED; it ends there once the estimator's bias is
-  learned (bias_learned), then TRACK (a mission is loaded) or HOVER.
+  learned (bias_learned), at the height or settled near it (a hover-thrust error
+  leaves an offset, W4-06b), then TRACK (a mission is loaded) or HOVER.
 - TRACK: Follow waypoints using position setpoints
 - HOVER: Hold position (e.g. after GPS loss or mission complete)
 - LAND: descent to touchdown (command_land), then LANDED
@@ -89,11 +90,23 @@ class FlightModeSupervisor:
     # Take-off (T1). The setpoint climbs at TAKEOFF_SPEED from the ground to TAKEOFF_ALTITUDE (or
     # command_takeoff's altitude): at most 2 m/s, where the estimator learns its vertical bias
     # (W4-08b: VERTICAL_LEARN_SPEED; PX4's MPC_TKO_SPEED is 1.5 m/s), so it learns while climbing.
-    # The take-off ends within TAKEOFF_TOLERANCE of the height, and only once the estimator reports
-    # bias_learned: until then dead reckoning cannot know a hover-thrust error.
+    # The take-off ends once the ramp is done, the vehicle is airborne and the estimator reports
+    # bias_learned (until then dead reckoning cannot know a hover-thrust error), and then:
+    # - at once within TAKEOFF_TOLERANCE of the height;
+    # - or once the vertical speed has stayed below TAKEOFF_SETTLE_SPEED for TAKEOFF_SETTLE_TIME
+    #   within TAKEOFF_BAND x the take-off altitude of the height (W4-06b, B-1): with a hover-thrust
+    #   error the tiers hold a steady offset (they have no vertical integrator; 3.00, 4.35 and
+    #   6.22 m instead of 5 m with 20, 10 and -18 % errors), so the 0.3 m test alone never ended
+    #   the take-off and the mission never started. The core's in-flight hover adaptation
+    #   (adapt_hover) then removes the offset in TRACK/HOVER;
+    # - or at the latest TAKEOFF_TIMEOUT after the ramp, wherever it is.
     TAKEOFF_ALTITUDE = 5.0      # m above the ground
     TAKEOFF_SPEED = 1.0         # m/s
     TAKEOFF_TOLERANCE = 0.3     # m
+    TAKEOFF_SETTLE_SPEED = 0.2  # m/s
+    TAKEOFF_SETTLE_TIME = 1.0   # s
+    TAKEOFF_BAND = 0.5          # x the take-off altitude: 2.5 m around a 5 m take-off height
+    TAKEOFF_TIMEOUT = 10.0      # s after the ramp: twice the 5 m ramp, plenty for any tier to settle
     LIFTOFF_HEIGHT = 0.5        # m above the ground: airborne from here (the estimator's GROUND_CLEARANCE)
 
     # Landing (T1): the setpoint descends at LAND_SPEED, at LAND_CRAWL_SPEED in the last
@@ -179,6 +192,8 @@ class FlightModeSupervisor:
         self.takeoff_setpoint_z = 0.0
         self.takeoff_target_z = 0.0
         self.takeoff_yaw = 0.0
+        self.takeoff_ramp_end: Optional[float] = None     # when the ramp reached the height (B-1)
+        self.takeoff_settled_since: Optional[float] = None
         self.bias_learned = True                          # the estimator's, from update()
 
         # Landing state
@@ -258,6 +273,8 @@ class FlightModeSupervisor:
             raise ValueError(f"take-off altitude must be a height > 0 m, got {altitude!r}")
         self.takeoff_altitude = altitude
         self.takeoff_start = None
+        self.takeoff_ramp_end = None
+        self.takeoff_settled_since = None
         self.ground_tracking = True
         self._set_mode(FlightMode.TAKEOFF, None)
         return True
@@ -540,9 +557,7 @@ class FlightModeSupervisor:
                 self.landed = False
             self.takeoff_setpoint_z = max(self.takeoff_setpoint_z - self.TAKEOFF_SPEED * self.dt,
                                           self.takeoff_target_z)
-            at_height = (self.takeoff_setpoint_z == self.takeoff_target_z
-                         and abs(float(state['position'][2]) - self.takeoff_target_z) <= self.TAKEOFF_TOLERANCE)
-            if at_height and self.bias_learned and not self.landed:
+            if self._takeoff_done(state, current_time):
                 if self.waypoints and not self.mission_complete:
                     self._set_mode(FlightMode.TRACK, current_time)
                 else:
@@ -590,6 +605,35 @@ class FlightModeSupervisor:
                 self._touchdown(current_time)
         elif self.mode != FlightMode.LANDED and self.mode != FlightMode.IDLE:
             self.landed = False
+
+    def takeoff_ramp_done(self) -> bool:
+        """In TAKEOFF, the setpoint's ramp has reached the take-off height."""
+        return (self.mode == FlightMode.TAKEOFF and self.takeoff_start is not None
+                and self.takeoff_setpoint_z == self.takeoff_target_z)
+
+    def _takeoff_done(self, state, current_time) -> bool:
+        """The take-off's end (TAKEOFF_* above): the ramp done, airborne, bias_learned, and at the
+        height, or settled within the band, or TAKEOFF_TIMEOUT after the ramp."""
+        if not self.takeoff_ramp_done():
+            return False
+        if self.takeoff_ramp_end is None:
+            self.takeoff_ramp_end = current_time
+        offset = abs(float(state['position'][2]) - self.takeoff_target_z)
+        if offset <= self.TAKEOFF_BAND * self.takeoff_altitude and \
+                abs(float(state['velocity'][2])) < self.TAKEOFF_SETTLE_SPEED:
+            if self.takeoff_settled_since is None:
+                self.takeoff_settled_since = current_time
+        else:
+            self.takeoff_settled_since = None
+        if self.landed or not self.bias_learned:
+            return False
+        settled = (self.takeoff_settled_since is not None
+                   and current_time - self.takeoff_settled_since >= self.TAKEOFF_SETTLE_TIME - 1e-9)
+        timed_out = current_time - self.takeoff_ramp_end >= self.TAKEOFF_TIMEOUT - 1e-9
+        if (settled or timed_out) and offset > self.TAKEOFF_TOLERANCE:
+            logger.warning(f"Take-off ends {offset:.2f} m from its height "
+                           f"({'settled' if settled else 'timeout'}): a hover-thrust error")
+        return offset <= self.TAKEOFF_TOLERANCE or settled or timed_out
 
     def _touchdown(self, current_time):
         self.landed = True

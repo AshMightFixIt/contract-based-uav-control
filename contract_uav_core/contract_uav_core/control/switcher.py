@@ -62,6 +62,18 @@ class ControllerSwitcher:
         
         logger.info("Controller Switcher initialized")
     
+    def set_hover_thrust(self, hover_thrust: float):
+        """The hover thrust of all three tiers (W4-06b: the core's in-flight hover adaptation): the
+        thrust each normalises its vertical acceleration with. It must lie within every tier's
+        [min_thrust, max_thrust] and be > 0, else ValueError and nothing changes."""
+        hover = float(hover_thrust)
+        for name, tier in self.controllers.items():
+            if not (hover > 0.0 and tier.min_thrust <= hover <= tier.max_thrust):
+                raise ValueError(f"{name}: hover thrust {hover!r} outside "
+                                 f"[{tier.min_thrust}, {tier.max_thrust}]")
+        for tier in self.controllers.values():
+            tier.hover_thrust = hover
+
     def switch_to(self, controller_name: str, current_time: float, reason: str = "",
                   priority: SwitchPriority = SwitchPriority.NORMAL):
         """Switch to a different controller.

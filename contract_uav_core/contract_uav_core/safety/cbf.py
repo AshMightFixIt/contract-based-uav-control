@@ -116,6 +116,14 @@ class CBFSafetyFilter:
         'land', 'landed', 'emergency'), or None (airborne). The core sets it every step."""
         self.phase = None if phase is None else str(phase)
 
+    def set_hover_thrust(self, hover_thrust: float):
+        """The hover thrust of the thrust model (W4-06b: the core's in-flight hover adaptation
+        keeps it equal to the tiers'). A value outside (0, max_thrust] raises ValueError."""
+        hover = float(hover_thrust)
+        if not (math.isfinite(hover) and 0.0 < hover <= self.max_thrust):
+            raise ValueError(f"hover thrust {hover_thrust!r} outside (0, {self.max_thrust}]")
+        self.hover_thrust = hover
+
     def set_ground_z(self, ground_z: float):
         """The ground's NED z (m): the altitude bounds are heights above it."""
         self.ground_z = float(ground_z)
