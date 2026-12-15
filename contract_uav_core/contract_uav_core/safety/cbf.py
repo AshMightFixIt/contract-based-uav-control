@@ -23,7 +23,9 @@ the flight phase and the airframe's thrust model:
   thrust on the ground (0.95) and stopped every landing at 2 m. The ground is
   ground_z (set_ground_z; the supervisor's ground, default the NED origin).
 - Speed: above velocity_max the vertical demand may not add to the vertical
-  speed, and the attitude is levelled (no horizontal acceleration). It used to
+  speed, and the commanded attitude loses the horizontal acceleration along the
+  velocity that adds to the speed (braking and sideways stay; W4-06b, NIT-1: it
+  levelled the attitude, no braking either). It used to
   cap the thrust at 0.5, below the x500's hover, so the vehicle sank.
 - Tilt: the commanded tilt sqrt(roll^2 + pitch^2) is limited to tilt_max with
   its direction kept, and a measured tilt beyond tilt_max commands level. It
@@ -237,7 +239,9 @@ class CBFSafetyFilter:
            demand, a_z <= lambda^2 h - 2 lambda v_z above the floor, a_z >= -(lambda^2 h' + 2 lambda
            v_z) below the ceiling (h, h' >= 0 inside), as thrust through the airframe's model.
         2. Speed above velocity_max: the vertical demand may not add to the vertical speed, and the
-           attitude is levelled.
+           commanded attitude's horizontal acceleration loses its part along the horizontal velocity
+           when that part adds to the speed (W4-06b, NIT-1: it levelled the attitude, which also
+           took away braking); braking and sideways stay.
         3. Tilt: the commanded tilt limited to tilt_max (direction kept); level if the measured
            tilt exceeds it.
         The thrust is never above max_thrust. Torques and rates are passed through.
@@ -266,38 +270,40 @@ class CBFSafetyFilter:
             h = z - self.altitude_min
             a_low = max(a_low, -(lam * lam * h) - 2.0 * lam * vz)
 
-        # 2. Speed: do not add to the vertical speed, and level the attitude
+        a_altitude = min(max(a_nominal, a_low), a_high) if a_low <= a_high else a_high
+
+        # 2. Speed: do not add to the vertical speed (and, in 3., to the horizontal one)
         speed = float(np.linalg.norm(velocity))
-        level = False
-        if speed >= self.velocity_max - self.margin:
-            if vertical and vz < 0.0:
+        over_speed = speed >= self.velocity_max - self.margin
+        if over_speed and vertical:
+            if vz < 0.0:
                 a_low = max(a_low, 0.0)              # climbing: no more upward acceleration
-            elif vertical and vz > 0.0:
+            elif vz > 0.0:
                 a_high = min(a_high, 0.0)            # descending: no more downward acceleration
-            level = True
-            rules.append('velocity')
 
         a_safe = min(max(a_nominal, a_low), a_high) if a_low <= a_high else a_high
         if a_safe != a_nominal:
             thrust = float(accel_to_thrust(a_safe, self.hover_thrust, self.min_thrust, self.max_thrust))
-            rules.append('altitude' if 'velocity' not in rules else 'velocity_vertical')
+            rules.append('altitude' if a_safe == a_altitude else 'velocity_vertical')
         if thrust > self.max_thrust:
             thrust = self.max_thrust
             rules.append('max_thrust')
         if thrust != float(nominal_control.get('thrust', thrust)):
             safe_control['thrust'] = thrust
 
-        # 3. Tilt: limit the commanded attitude (what PX4 receives); level if already beyond
+        # 3. The speed rule's horizontal part, then the tilt: limit the commanded attitude (what PX4
+        # receives); level if already beyond
         attitude = state['attitude']
         if 'desired_attitude' in nominal_control:
             desired = np.array(nominal_control['desired_attitude'], dtype=float)
+            if over_speed and self._remove_acceleration_along(desired, velocity):
+                rules.append('velocity')
             measured_tilt = math.hypot(float(attitude[0]), float(attitude[1]))
             tilt = math.hypot(desired[0], desired[1])
-            if level or measured_tilt > self.tilt_max:
+            if measured_tilt > self.tilt_max:
                 if tilt > 0.0:
                     desired[0] = desired[1] = 0.0
-                    if not level:
-                        rules.append('tilt')
+                    rules.append('tilt')
             elif tilt > self.tilt_max:
                 desired[0] *= self.tilt_max / tilt
                 desired[1] *= self.tilt_max / tilt
@@ -306,6 +312,27 @@ class CBFSafetyFilter:
                 safe_control['desired_attitude'] = desired
 
         return safe_control, tuple(dict.fromkeys(rules))
+
+    @staticmethod
+    def _remove_acceleration_along(desired: np.ndarray, velocity: np.ndarray) -> bool:
+        """The speed rule's horizontal part (W4-06b, NIT-1), in place on desired [roll, pitch, yaw]:
+        the horizontal acceleration it commands (the inverse of frames.accel_to_attitude: forward
+        -pitch g, right roll g, in the frame of its yaw) loses its component along the horizontal
+        velocity when that component adds to the speed. True if it changed."""
+        horizontal = math.hypot(float(velocity[0]), float(velocity[1]))
+        if horizontal < 1e-6:
+            return False
+        un, ue = float(velocity[0]) / horizontal, float(velocity[1]) / horizontal
+        cy, sy = math.cos(float(desired[2])), math.sin(float(desired[2]))
+        forward, right = -float(desired[1]) * GRAVITY, float(desired[0]) * GRAVITY
+        north, east = cy * forward - sy * right, sy * forward + cy * right
+        along = north * un + east * ue
+        if along <= 1e-9:                            # braking, across, or none (rounding aside)
+            return False
+        north, east = north - along * un, east - along * ue
+        forward, right = cy * north + sy * east, -sy * north + cy * east
+        desired[0], desired[1] = right / GRAVITY, -forward / GRAVITY
+        return True
 
     def get_statistics(self) -> Dict[str, any]:
         """Get CBF filter statistics"""

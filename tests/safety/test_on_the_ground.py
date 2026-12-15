@@ -24,7 +24,7 @@ def runaway(z, vz):
 
 
 @pytest.mark.parametrize('phase', ['idle', 'landed'])
-@pytest.mark.parametrize('z, vz', [(-49.5, -7.55), (-256.0, -7.55), (600.0, 11.9), (-1.0, 15.0), (0.0, -20.0)])
+@pytest.mark.parametrize('z, vz', [(-49.5, -7.55), (-256.0, -7.55), (600.0, 11.9), (-1.0, 15.0), (0.0, 20.0)])
 def test_the_filter_passes_thrust_0_unchanged_on_the_ground_whatever_the_estimate(phase, z, vz):
     """A runaway estimate (near or beyond the ceiling, under the ground, at 15-20 m/s, beyond the speed
     limit) in IDLE or LANDED: the command (thrust 0, level) comes back unchanged, no rule acts."""

@@ -81,16 +81,36 @@ def test_the_floor_is_relative_to_the_ground():
     assert not intervened
 
 
-def test_the_speed_rule_keeps_hover_and_levels_the_attitude():
+def test_the_speed_rule_keeps_hover_and_removes_the_acceleration_along_the_velocity():
     """At 15 m/s the old rule capped the thrust at 0.5, below the x500's hover 0.6 (it sank). Now a
-    level vertical demand is left alone, the attitude is levelled, and the vertical speed is not
-    added to."""
+    level vertical demand is left alone, the commanded acceleration along the velocity is removed
+    (here all of it: level), and the vertical speed is not added to."""
     f = cbf('x500_sitl', 'track')
     out, intervened = f.filter_control(state(-10.0, 0.0, v=(15.0, 0.0)), control(0.6, (0.0, -0.2, 0.0)), 1.0)
-    assert intervened and out['thrust'] == 0.6
-    assert np.array_equal(out['desired_attitude'], [0.0, 0.0, 0.0])
+    assert intervened and out['thrust'] == 0.6 and f.last_rules == ('velocity',)
+    assert np.allclose(out['desired_attitude'], [0.0, 0.0, 0.0])
     out, _ = f.filter_control(state(-10.0, -2.0, v=(15.0, 0.0)), control(0.8), 1.0)      # climbing
-    assert out['thrust'] == pytest.approx(0.6)                                          # no more up
+    assert out['thrust'] == pytest.approx(0.6) and f.last_rules == ('velocity_vertical',)
+
+
+@pytest.mark.parametrize('v, attitude, expected', [
+    ((15.0, 0.0), (0.0, 0.3, 0.0), (0.0, 0.3)),                 # braking (nose up while going north): kept
+    ((15.0, 0.0), (0.2, 0.0, 0.0), (0.2, 0.0)),                 # sideways: kept
+    ((15.0, 0.0), (0.1, -0.2, 0.0), (0.1, 0.0)),                # forward part removed, sideways kept
+    ((10.6, 10.6), (0.0, -0.2, 0.0), (-0.1, -0.1)),             # north-east: the part along it removed
+    ((15.0, 0.0), (0.0, -0.2, math.pi / 2), (0.0, -0.2)),       # heading east, forward = east: across, kept
+    ((15.0, 0.0), (-0.2, 0.0, math.pi / 2), (0.0, 0.0)),        # heading east, left = north: along, removed
+    ((15.0, 0.0), (0.2, 0.0, math.pi / 2), (0.2, 0.0))])        # heading east, right = south: braking, kept
+def test_nit1_the_speed_rule_keeps_braking(v, attitude, expected):
+    """W4-06b (NIT-1): above the speed limit only the commanded horizontal acceleration along the
+    velocity that adds to the speed is removed; braking and sideways commands stay, at any heading.
+    (It levelled the attitude, which also took away braking.)"""
+    f = cbf('x500_sitl', 'track')
+    out, _ = f.filter_control(state(-10.0, 0.0, v=v), control(0.6, attitude), 1.0)
+    assert out['desired_attitude'][0:2] == pytest.approx(expected, abs=1e-9)
+    assert out['desired_attitude'][2] == attitude[2]
+    braking = expected == attitude[0:2]
+    assert ('velocity' in f.last_rules) is (not braking)
 
 
 def test_the_tilt_rule_limits_the_commanded_attitude():
