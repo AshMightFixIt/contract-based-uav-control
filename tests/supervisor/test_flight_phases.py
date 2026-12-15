@@ -110,11 +110,11 @@ def test_the_landing_descends_past_the_old_floor_to_touchdown():
         z, vz, t = setpoint['position'][2], setpoint['velocity'][2], t + 0.02
     modes = [h[0] for h in history]
     assert modes[-1] == 'landed' and supervisor.landed and supervisor.ground_tracking
-    assert 0.0 < max(h[1] for h in history) <= supervisor.LAND_PUSH_DEPTH          # past the ground
+    # past the ground, and on down at the crawl until touchdown (W4-06b: no stop 0.5 m under it)
+    assert 0.0 < max(h[1] for h in history) <= supervisor.LAND_CRAWL_SPEED * (supervisor.LAND_DETECT_TIME + 0.1)
     assert {h[3] for h in history[:-1]} == {'Hinf'}
-    for _, z_sp, v_sp, _, _ in history[:-1]:      # 0.5 m/s above 1.5 m, then the crawl, then pressed down
-        expected = (supervisor.LAND_SPEED if -z_sp > supervisor.LAND_CRAWL_HEIGHT
-                    else supervisor.LAND_CRAWL_SPEED if z_sp < supervisor.LAND_PUSH_DEPTH else 0.0)
+    for _, z_sp, v_sp, _, _ in history[:-1]:      # 0.5 m/s above 1.5 m, then the crawl to touchdown
+        expected = supervisor.LAND_SPEED if -z_sp > supervisor.LAND_CRAWL_HEIGHT else supervisor.LAND_CRAWL_SPEED
         assert v_sp == expected
     # LANDED is LAND_DETECT_TIME after the estimate is on the ground and still
     t_ground = next(k for k, h in enumerate(history) if h[4]) * 0.02

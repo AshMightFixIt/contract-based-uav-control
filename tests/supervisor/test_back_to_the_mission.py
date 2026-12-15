@@ -4,8 +4,10 @@
   GPS has been good, with a trusted position, for RESUME_DWELL (2 s); resume_mission() at once.
   Before W4-06 nothing left HOVER: the sensor benchmark and demo wrote supervisor.mode = TRACK.
 - A HOVER whose position is untrusted for UNTRUSTED_HOVER_LIMIT (20 s, counted from
-  position_trusted dropping) lands; with a dead-reckoned estimate the landing does not declare
-  touchdown (it would cut the thrust in the air) until the position is trusted again.
+  position_trusted dropping) lands. W4-06b (B-2): with a measured height (pass-through, PX4's z) the
+  landing is closed loop and touches down on that height; without one (fusion without GPS) it lands
+  open loop on the thrust measured before the loss, with a timed LANDED, and the closed-loop landing
+  takes over when the height is measured again (tests/supervisor/test_landing_without_gps.py).
 - A reset of the estimate: the setpoint keeps its intended point and returns at
   RESET_RETURN_SPEED_XY (1.5 m/s). G1.6's 6 m/s gust (12.99 m reset): the setpoint jumps with the
   reset, the vehicle is back within 0.5 m after 11.4 s at a peak 2.97 m/s; without the reaction the
@@ -108,6 +110,10 @@ def test_a_commanded_hover_is_not_resumed_on_its_own():
 
 @pytest.mark.parametrize('reason', ['gps_loss', 'commanded'])
 def test_an_untrusted_hover_lands_after_the_limit(reason):
+    """The limit, then (W4-06b, B-2) without a measured height the open-loop landing: its profile
+    starts on the limit's step, the H-inf is forced, and LANDED comes when its time is up (here with
+    no thrust measured, the profile is flown closed loop on the estimate; the closed-loop flights
+    are in test_landing_without_gps.py). At 17c8294 this landing never ended without GPS."""
     supervisor = hovering_after_a_gps_loss()
     if reason == 'commanded':
         supervisor.command_hover(np.array([2.0, 0.0, -5.0]))
@@ -117,35 +123,50 @@ def test_an_untrusted_hover_lands_after_the_limit(reason):
     assert supervisor.get_mode().value == 'hover'                           # 19.98 s untrusted
     t = tick(supervisor, t, gps=False, trusted=False)
     assert supervisor.get_mode().value == 'land'
-    # a dead-reckoned landing never declares touchdown, and has no floor
-    for _ in range(1000):
-        setpoint, controller = supervisor.update(at([2.0, 0.0, 0.0]), CALM, 'PID', False, t,
+    profile = supervisor.blind_landing
+    assert profile is not None and profile['start'] == pytest.approx(t - 0.02)
+    landed_at = profile['start'] + profile['landed_after']
+    while t < landed_at - 0.03:
+        setpoint, controller = supervisor.update(at([2.0, 0.0, -5.0]), CALM, 'PID', False, t,
                                                  estimator_status={'position_trusted': False})
         t += 0.02
     assert supervisor.get_mode().value == 'land' and controller == 'Hinf'
-    assert setpoint['position'][2] > 2.0 and setpoint['velocity'][2] > 0.0
-    for _ in range(60):                                                     # trusted, on the ground
-        supervisor.update(at([2.0, 0.0, 0.0]), CALM, 'PID', True, t, estimator_status={'position_trusted': True})
+    supervisor.update(at([2.0, 0.0, -5.0]), CALM, 'PID', False, t + 0.02, estimator_status={'position_trusted': False})
+    assert supervisor.get_mode().value == 'landed' and supervisor.landed
+
+
+def test_with_a_measured_height_the_limit_lands_closed_loop_on_it():
+    """W4-06b (B-2 a): the position untrusted (pass-through, eph 6 m) but the height measured
+    (height_trusted): the time limit's landing is closed loop, and touchdown follows the measured
+    height, whatever position_trusted says (at 17c8294 it waited for position_trusted for ever)."""
+    supervisor = hovering_after_a_gps_loss()
+    status = {'position_trusted': False, 'height_trusted': True, 'bias_learned': True}
+    t = 2.0
+    for _ in range(1012):
+        supervisor.update(at([2.0, 0.0, -5.0]), CALM, 'PID', True, t, estimator_status=status)
+        t += 0.02
+    assert supervisor.get_mode().value == 'land' and supervisor.blind_landing is None
+    for _ in range(60):                                                     # on the ground, still
+        supervisor.update(at([2.0, 0.0, 0.0]), CALM, 'PID', True, t, estimator_status=status)
         t += 0.02
     assert supervisor.get_mode().value == 'landed'
 
 
-def test_a_blind_descent_restarts_from_the_vehicle_when_trust_returns():
-    """A landing without a trusted position runs its setpoint down with no floor; when the position is
-    trusted again (the estimate reset to the measurement, here still 3 m up) the descent restarts from
-    where the vehicle is, at the scheduled speed. Clamped to the floor instead, the setpoint jumped
-    3.5 m below the vehicle and the H-inf dived at 1.3 m/s (closed loop, GPS lost 2 s after the start)."""
+def test_the_closed_loop_landing_takes_over_when_the_height_is_measured_again():
+    """W4-06b (B-2 c): a landing without a measured height is the open-loop one; on the first step the
+    height is measured again (here 3 m up) the closed-loop landing takes over from where the vehicle
+    is, at the scheduled speed, and its touchdown detector decides (not the open-loop timer)."""
     from contract_uav_core.control.supervisor import FlightModeSupervisor
     supervisor = FlightModeSupervisor(0.02)
     supervisor.command_land()
     t = 0.0
-    for _ in range(1500):                                                    # 30 s blind
-        setpoint, _ = supervisor.update(at([0.0, 0.0, -3.0]), CALM, 'PID', False, t,
-                                        estimator_status={'position_trusted': False})
+    for _ in range(100):                                                     # 2 s without a height
+        supervisor.update(at([0.0, 0.0, -3.0]), CALM, 'PID', False, t, estimator_status={'position_trusted': False})
         t += 0.02
-    assert setpoint['position'][2] > 5.0                                    # far below the ground
+    assert supervisor.blind_landing is not None
     setpoint, _ = supervisor.update(at([0.0, 0.0, -3.0]), CALM, 'PID', True, t,
                                     estimator_status={'position_trusted': True})
+    assert supervisor.blind_landing is None and 'thrust' not in setpoint
     assert setpoint['position'][2] == pytest.approx(-3.0 + supervisor.LAND_SPEED * 0.02)
     assert setpoint['velocity'][2] == supervisor.LAND_SPEED
 
@@ -232,11 +253,12 @@ def test_closed_loop_the_mission_resumes_and_completes_after_a_gps_loss():
 def test_closed_loop_an_untrusted_hover_lands_and_touches_down_once_trusted():
     """T2/T7 closed loop (x500, no wind sensor, so position_trusted drops about 1.7 s after the loss):
     a commanded hover, GPS lost for 30 s from 6 s (the bias learned). LAND 20 s after the flag
-    dropped; the descent goes on with no floor and no touchdown while dead-reckoned (|vz| < 1 m/s,
-    no free fall); with the GPS back the landing ends in touchdown below 0.5 m/s, LANDED, thrust 0.
-    (With the loss at 2 s, before the vertical bias is learned, the vertical dead reckoning drifted
-    2.15 m in the 22 s and the blind descent met the ground at 0.65 m/s: the take-off's own GPS-loss
-    reaction, T1, is what covers a loss that early.)"""
+    dropped; W4-06b (B-2): without a measured height, open loop on the thrust measured before the loss
+    (no free fall: |vz| < 1.2 m/s; the ground at 1.05 m/s, OBSERVED); its timer (from the estimate's
+    3 epv) is still running when the GPS returns at 36 s, and the closed-loop landing takes over:
+    LANDED 1 s later on its touchdown detector, thrust 0 (a lift of millimetres at the hand-over,
+    the second contact at 0.01 m/s). At 17c8294 the landing followed the dead-reckoned estimate down
+    with no floor and touched down at 0.4 m/s once the GPS was back."""
     flight = Flight(70.0, gps_off=[(6.0, 36.0)], mission=False, wind_sensor=False)
     dropped = next(i for i, r in enumerate(flight.rows) if not r[4])
     assert 1.0 < flight.t[dropped] - 6.0 < 2.5
@@ -245,10 +267,10 @@ def test_closed_loop_an_untrusted_hover_lands_and_touches_down_once_trusted():
     assert all(m == 'land' for m in flight.mode[k_land:flight.first('landed')])
     z = np.array([r[2][2] for r in flight.rows])
     vz = np.array([r[3][2] for r in flight.rows])
-    assert np.max(np.abs(vz)) < 1.0
+    assert np.max(np.abs(vz)) < 1.2
     contacts = [i for i in range(1, len(z)) if z[i] >= -1e-9 and z[i - 1] < -1e-9]
-    assert len(contacts) == 1 and vz[contacts[0] - 1] < 0.5
-    assert flight.t[flight.first('landed')] > 36.0                          # only once trusted again
+    assert contacts and vz[contacts[0] - 1] < 1.2 and all(vz[i - 1] < 0.1 for i in contacts[1:])
+    assert 36.0 < flight.t[flight.first('landed')] < 37.5                   # on the detector, not the timer
     assert flight.mode[-1] == 'landed' and flight.rows[-1][5] == 0.0
 
 

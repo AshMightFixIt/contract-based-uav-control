@@ -21,10 +21,17 @@ Flight Modes (the phases of a whole flight, W4-06 T1):
 Without on_ground=True or command_takeoff the supervisor starts in HOVER and a
 mission starts TRACK at once: today's start in the air.
 
-Back to the mission (T2, K08): a HOVER after a GPS loss resumes what it interrupted (TRACK, or
-the take-off) on its own once the GPS has been good, with a trusted position, for RESUME_DWELL
-(auto_resume), and resume_mission() resumes at once. A HOVER whose position estimate is
-untrusted for UNTRUSTED_HOVER_LIMIT lands (PX4's failsafe lands at once without a position).
+Back to the mission (T2, K08): a HOVER after a GPS loss resumes what it interrupted (TRACK) on
+its own once the GPS has been good, with a trusted position, for RESUME_DWELL (auto_resume), and
+resume_mission() resumes at once. A HOVER whose position estimate is untrusted for
+UNTRUSTED_HOVER_LIMIT lands (PX4's failsafe lands at once without a position).
+
+Landing without a measured height (W4-06b, B-2): the landing's touchdown needs a trusted height
+(height_trusted: the core's, from the estimator), not a trusted horizontal position. Without one
+(fusion without GPS) the landing is the open-loop one (BLIND_*): the thrust measured over the last
+second with GPS, a predicted descent and a timed LANDED; when the height is measured again the
+closed-loop landing and its touchdown detector take over. A GPS loss in TAKEOFF always lands open
+loop.
 A reset of the estimate (the estimator's reset counters, after a GPS outage) keeps the intended
 setpoint: the setpoint is shifted by the jump and the shift returns to zero at
 RESET_RETURN_SPEED_XY / _Z, so the vehicle flies back at a limited speed.
@@ -110,25 +117,32 @@ class FlightModeSupervisor:
     LIFTOFF_HEIGHT = 0.5        # m above the ground: airborne from here (the estimator's GROUND_CLEARANCE)
 
     # Landing (T1): the setpoint descends at LAND_SPEED, at LAND_CRAWL_SPEED in the last
-    # LAND_CRAWL_HEIGHT (PX4: MPC_LAND_SPEED, MPC_LAND_CRWL), on to LAND_PUSH_DEPTH below the ground
-    # so the controller keeps the vehicle pressed down at touchdown. Touchdown: within
+    # LAND_CRAWL_HEIGHT (PX4: MPC_LAND_SPEED, MPC_LAND_CRWL), and on below the ground until touchdown
+    # is detected, so the controller presses the vehicle down. (W4-06b: it stopped 0.5 m below the
+    # ground; the tiers have no vertical integrator, so with a hover-thrust error not yet learned
+    # they hold the vehicle above their setpoint, by up to 2.6 m at 21 % (T6b), and a landing whose
+    # GPS came back mid-way hung 1.26 m up for good with plant 0.60 / core 0.728.) Touchdown: within
     # LAND_DETECT_HEIGHT of the ground and below LAND_DETECT_SPEED vertically for LAND_DETECT_TIME.
     LAND_SPEED = 0.5            # m/s
     LAND_CRAWL_HEIGHT = 1.5     # m
     LAND_CRAWL_SPEED = 0.3      # m/s
-    LAND_PUSH_DEPTH = 0.5       # m below the ground
     LAND_DETECT_HEIGHT = 0.3    # m
     LAND_DETECT_SPEED = 0.2     # m/s
     LAND_DETECT_TIME = 1.0      # s
 
-    # A GPS loss during the take-off before bias_learned (W4-08b handoff): the vertical estimate
-    # cannot know a hover-thrust error yet (20 %: 41-43 m up in 8 s, or the ground in 2.7 s), so the
-    # landing does not use it. It holds the climb thrust and lands open loop: the thrust that held
-    # the climb is measured over the last BLIND_WINDOW with GPS, corrected by the measured vertical
-    # acceleration (thrust * g / (g - a_z), the hover thrust of the vehicle as it really is), then
-    # the vehicle is braked at BLIND_BRAKE_ACCEL to a BLIND_DESCENT_SPEED descent, held with
-    # BLIND_SINK_ACCEL more downward demand (so that a thrust measured a little high still descends),
-    # and LANDED (thrust 0) BLIND_TIME_MARGIN times the predicted touchdown time after the loss.
+    # The open-loop landing (T1; W4-06b, B-2): after a GPS loss during the take-off (W4-08b handoff:
+    # the vertical estimate cannot know a hover-thrust error yet, 20 %: 41-43 m up in 8 s, or the
+    # ground in 2.7 s; and W4-06b: even with bias_learned just True the residual took the vehicle
+    # 112 m up in 34 s on dead reckoning), and for any landing without a measured height (the T2 time
+    # limit, a loss during a landing). It does not use the estimated height. The thrust that held
+    # the vehicle is measured over the last BLIND_WINDOW with GPS (its vertical component, thrust x
+    # cos(roll) cos(pitch)), corrected by the measured vertical acceleration (thrust * g / (g - a_z):
+    # the hover thrust of the vehicle as it really is); the vehicle is braked at BLIND_BRAKE_ACCEL to
+    # a BLIND_DESCENT_SPEED descent, held with BLIND_SINK_ACCEL more downward demand (so that a
+    # thrust measured a little high still descends), the thrust divided by the measured tilt's
+    # cos(roll) cos(pitch); and LANDED (thrust 0) BLIND_TIME_MARGIN times the touchdown time predicted
+    # from the estimated height after the start, or 2 s after the one predicted from its bound (the
+    # estimated height plus 3 epv, W4-06b: after 25 s of dead reckoning epv is about 25 m), if later.
     BLIND_WINDOW = 1.0          # s
     BLIND_BRAKE_ACCEL = 1.0     # m/s^2
     BLIND_DESCENT_SPEED = 0.5   # m/s
@@ -139,7 +153,8 @@ class FlightModeSupervisor:
     # been good, with a trusted position, for this long.
     RESUME_DWELL = 2.0          # s
     # A HOVER (any reason) whose position is untrusted (the estimator's position_trusted: eph > 5 m
-    # or, while no height is measured, epv > 3.5 m) for this long lands. The clock starts when the
+    # or, while no height is measured, epv > 3.5 m) for this long lands: closed loop with a measured
+    # height (pass-through: PX4's z valid, epv <= 3.5 m), else open loop (W4-06b). The clock starts when the
     # flag drops, not at the loss: 1.7 s after any GPS loss without a wind sensor (the gust limit),
     # 2.8-3.1 s in hover with one (W4-08b round 3). 20 s: G1.6's 20 s hover outage holds within
     # 0.65 m (untrusted for about 17 s); the dead-reckoned estimate keeps worsening after that.
@@ -204,7 +219,6 @@ class FlightModeSupervisor:
         self.landing_yaw = 0.0
         self.touchdown_since: Optional[float] = None
         self.landed_time: Optional[float] = None
-        self._landing_trusted = True                      # the landing's position was trusted last step
         # The open-loop landing after a take-off GPS loss (BLIND_*): None, or its profile
         self.blind_landing: Optional[Dict] = None
         # (thrust, measured vz) of the last BLIND_WINDOW with GPS (note_thrust)
@@ -220,9 +234,12 @@ class FlightModeSupervisor:
         self.last_transition_time = 0.0
         self.transition_cooldown = 1.0  # seconds
 
-        # Sensor availability; the estimator's position_trusted (from update's estimator_status)
+        # Sensor availability; the estimator's position_trusted (from update's estimator_status);
+        # W4-06b: whether the height is measured (height_trusted, from the core) and the estimator's epv
         self.gps_available = True
         self.position_trusted = True
+        self.height_trusted = True
+        self.epv = 0.0
 
         # Back to the mission (T2): resume on its own (auto_resume), the mode a GPS-loss hover
         # interrupted, since when the GPS has been good, since when the position is untrusted
@@ -291,12 +308,16 @@ class FlightModeSupervisor:
         """Trigger emergency mode."""
         self._set_mode(FlightMode.EMERGENCY, None)
 
-    def note_thrust(self, thrust: float):
-        """The thrust sent this step (after the safety filter); the core calls it every step. Kept
-        with the step's measured vertical speed over the last BLIND_WINDOW while the GPS is good,
-        for the open-loop landing after a take-off GPS loss."""
-        if self.gps_available and self._last_vz is not None and math.isfinite(float(thrust)):
-            self._thrust_window.append((float(thrust), self._last_vz))
+    def note_thrust(self, thrust: float, attitude=None):
+        """The thrust sent this step (after the safety filter) and the estimated attitude; the core
+        calls it every step. Its vertical component, thrust x cos(roll) cos(pitch) (W4-06b: a
+        cruise's tilt otherwise read as 2-5 % more hover thrust), is kept with the step's measured
+        vertical speed over the last BLIND_WINDOW while the GPS is good, for the open-loop landing."""
+        thrust = float(thrust)
+        if attitude is not None:
+            thrust *= math.cos(float(attitude[0])) * math.cos(float(attitude[1]))
+        if self.gps_available and self._last_vz is not None and math.isfinite(thrust):
+            self._thrust_window.append((thrust, self._last_vz))
 
     # --- the tick ---------------------------------------------------------------------------------
 
@@ -317,7 +338,8 @@ class FlightModeSupervisor:
             recommended_controller: Contract-based recommendation ('PID', 'MPC', or 'Hinf')
             gps_available: Whether GPS sensor contract is satisfied
             current_time: Simulation time
-            estimator_status: optional, ContractAwareEKF.get_status() (bias_learned is read)
+            estimator_status: optional, ContractAwareEKF.get_status() (bias_learned, position_trusted,
+                epv and the reset counters are read), plus the core's height_trusted (W4-06b)
 
         Returns:
             (setpoint, controller_name)
@@ -327,7 +349,11 @@ class FlightModeSupervisor:
         if estimator_status is not None:
             self.bias_learned = bool(estimator_status.get('bias_learned', True))
             self.position_trusted = bool(estimator_status.get('position_trusted', True))
+            self.epv = float(estimator_status.get('epv', 0.0) or 0.0)
             self._note_resets(estimator_status)
+        # The height (W4-06b, B-2): the core's height_trusted; without it, the GPS and the position
+        self.height_trusted = bool((estimator_status or {}).get(
+            'height_trusted', gps_available and self.position_trusted))
 
         # Check automatic mode transitions
         self._check_transitions(state, system_conditions, gps_available, current_time)
@@ -499,48 +525,69 @@ class FlightModeSupervisor:
         return setpoint
 
     def _takeoff_gps_loss(self, state, current_time):
-        """A GPS loss during the take-off. Still on the ground: abort (IDLE). Airborne with the
-        bias learned: HOVER, braking, as in TRACK. Airborne before bias_learned: the open-loop
-        landing (BLIND_*): the dead-reckoned height cannot know a hover-thrust error yet, and the
-        flag that says so (position_trusted) can come only 0.42 s before ground contact (W4-08b),
-        so the loss itself is the trigger."""
+        """A GPS loss (or an untrusted position) during the take-off. Still on the ground: abort
+        (IDLE). Airborne: the open-loop landing (BLIND_*), whether or not bias_learned (W4-06b,
+        B-2 b): before it the dead-reckoned height cannot know a hover-thrust error, and the flag
+        that says so (position_trusted) can come only 0.42 s before ground contact (W4-08b); just
+        after it the residual of the bias still carried the vehicle away on dead reckoning (112 m
+        up 34 s after a loss 4 s into the climb, R-06). So the loss itself is the trigger."""
         if self.landed:
             self._set_mode(FlightMode.IDLE, current_time)
             return
-        if self.bias_learned:
-            self._start_hover(state, 'gps_loss', True, current_time)
-            return
-        self.blind_landing = self._blind_profile(state, current_time)
+        self._start_blind_landing(state, current_time, 'take-off GPS loss', from_window=True)
+
+    def _start_blind_landing(self, state, current_time, why: str, from_window: bool = False):
+        """LAND, open loop (BLIND_*), from where the vehicle is. from_window: the vertical speed at
+        the start is the last measured one (the GPS was lost on this step), else the estimate's."""
+        self.blind_landing = self._blind_profile(state, current_time, from_window)
         self.landing_start_position = state['position'].copy()
-        self.landing_yaw = state['attitude'][2]
+        self.landing_start_time = current_time
+        self.landing_yaw = float(state['attitude'][2])
         self.touchdown_since = None
         self._set_mode(FlightMode.LAND, current_time)
-        logger.warning(f"Take-off GPS loss before the bias is learned: open-loop landing "
-                       f"(hover thrust measured {self.blind_landing['hover']:.3f})")
+        hover = self.blind_landing['hover']
+        logger.warning(f"{why}: open-loop landing (hover thrust measured "
+                       f"{'none' if hover is None else f'{hover:.3f}'}, LANDED after "
+                       f"{self.blind_landing['landed_after']:.1f} s)")
 
-    def _blind_profile(self, state, current_time) -> Dict:
-        """The open-loop landing (BLIND_*): the measured hover thrust, and the predicted heights."""
+    def _end_blind_landing(self, state):
+        """The height is measured again during the open-loop landing (W4-06b, B-2 c): the closed-loop
+        landing takes over from where the vehicle is, with its touchdown detector."""
+        self.blind_landing = None
+        self.reset_offset[:] = 0.0
+        self.landing_setpoint_z = float(state['position'][2])
+        self.touchdown_since = None
+        logger.info("Height measured again: the closed-loop landing takes over")
+
+    def _blind_profile(self, state, current_time, from_window: bool = False) -> Dict:
+        """The open-loop landing (BLIND_*): the measured hover thrust (vertical component), the start
+        height h0 (the estimate, for the setpoint) and its bound h0 + 3 epv (for the timing)."""
         g = GRAVITY
         samples = list(self._thrust_window)
         v0 = float(state['velocity'][2])
         if len(samples) >= 2:
             thrust = float(np.mean([s[0] for s in samples]))
             accel = (samples[-1][1] - samples[0][1]) / ((len(samples) - 1) * self.dt)
-            v0 = samples[-1][1]
+            if from_window:
+                v0 = samples[-1][1]
             hover = thrust * g / max(g - accel, 0.5 * g)
         else:
             hover = None
         h0 = self.ground_z - float(state['position'][2])
         a_brake, v_d, a_sink = self.BLIND_BRAKE_ACCEL, self.BLIND_DESCENT_SPEED, self.BLIND_SINK_ACCEL
         t_brake = max((v_d - v0) / a_brake, 0.0)
-        # height left after the brake (NED velocity v0 -> v_d at +a_brake)
-        h_brake = h0 - (v0 * t_brake + 0.5 * a_brake * t_brake ** 2)
-        # then h = h_brake - v_d t - a_sink t^2 / 2 = 0
-        t_rest = (-v_d + math.sqrt(v_d * v_d + 2.0 * a_sink * max(h_brake, 0.0))) / a_sink
-        t_touchdown = t_brake + t_rest
+
+        def touchdown_time(height):
+            # height left after the brake (NED velocity v0 -> v_d at +a_brake), then
+            # h = h_brake - v_d t - a_sink t^2 / 2 = 0
+            h_brake = height - (v0 * t_brake + 0.5 * a_brake * t_brake ** 2)
+            return t_brake + (-v_d + math.sqrt(v_d * v_d + 2.0 * a_sink * max(h_brake, 0.0))) / a_sink
+
+        t_touchdown = touchdown_time(h0)
+        t_bound = touchdown_time(h0 + 3.0 * self.epv)
         return {'start': current_time, 'hover': hover, 'v0': v0, 'h0': h0, 't_brake': t_brake,
-                'touchdown': t_touchdown,
-                'landed_after': max(self.BLIND_TIME_MARGIN * t_touchdown, t_touchdown + 2.0)}
+                'touchdown': t_touchdown, 'height_bound': h0 + 3.0 * self.epv,
+                'landed_after': max(self.BLIND_TIME_MARGIN * t_touchdown, t_touchdown + 2.0, t_bound + 2.0)}
 
     def _update_phase(self, state, current_time):
         """The take-off and landing progress: lift-off, the take-off's end, touchdown."""
@@ -573,29 +620,25 @@ class FlightModeSupervisor:
                 self.landing_setpoint_z = float(state['position'][2])
                 self.landing_yaw = float(state['attitude'][2])
                 self.touchdown_since = None
-                self._landing_trusted = self.gps_available and self.position_trusted
+            # W4-06b (B-2): the closed-loop landing needs a measured height (height_trusted:
+            # pass-through, PX4's z valid with epv <= 3.5 m, whatever its eph; fusion, a GPS height
+            # fused). Without one the estimated height cannot say where the ground is: declared from
+            # it, LANDED cut the thrust 6 m up (G1.6, 40 s), and waiting for a trusted position never
+            # ended (hovering at 0.02-0.49 m, or at min_thrust in pass-through, R-06). So it lands open
+            # loop on the measured thrust with a timed LANDED; and back to closed loop once measured.
+            if self.blind_landing is None and not self.height_trusted:
+                self._start_blind_landing(state, current_time, 'Landing without a measured height')
             if self.blind_landing is not None:
-                if current_time - self.blind_landing['start'] >= self.blind_landing['landed_after']:
-                    self._touchdown(current_time)
-                return
-            # Without GPS or with an untrusted position (the time-limit landing) the estimated
-            # height cannot say where the ground is: the descent goes on, with no floor, and
-            # touchdown waits for a trusted position (as PX4's Descend waits for its land detector).
-            # Declared from a dead-reckoned estimate, LANDED cut the thrust 6 m up (G1.6, 40 s).
-            trusted = self.gps_available and self.position_trusted
-            floor = self.ground_z + self.LAND_PUSH_DEPTH
-            if trusted and not self._landing_trusted:
-                # trusted again (the estimate has been reset to the measurement): the descent
-                # restarts from where the vehicle is, not from the dead-reckoned setpoint
-                self.landing_setpoint_z = min(float(state['position'][2]), floor)
-            self._landing_trusted = trusted
-            if self.landing_setpoint_z < floor or not trusted:
-                rate = self.LAND_SPEED if self.ground_z - self.landing_setpoint_z > self.LAND_CRAWL_HEIGHT \
-                    else self.LAND_CRAWL_SPEED
-                self.landing_setpoint_z += rate * self.dt
-            if trusted:
-                self.landing_setpoint_z = min(self.landing_setpoint_z, floor)
-            near = (trusted and height <= self.LAND_DETECT_HEIGHT
+                if self.height_trusted:
+                    self._end_blind_landing(state)
+                else:
+                    if current_time - self.blind_landing['start'] >= self.blind_landing['landed_after']:
+                        self._touchdown(current_time)
+                    return
+            rate = self.LAND_SPEED if self.ground_z - self.landing_setpoint_z > self.LAND_CRAWL_HEIGHT \
+                else self.LAND_CRAWL_SPEED
+            self.landing_setpoint_z += rate * self.dt
+            near = (height <= self.LAND_DETECT_HEIGHT
                     and abs(float(state['velocity'][2])) <= self.LAND_DETECT_SPEED)
             if not near:
                 self.touchdown_since = None
@@ -752,26 +795,26 @@ class FlightModeSupervisor:
 
         NED frame: negative Z = altitude above ground. The setpoint descends from where the
         landing starts at LAND_SPEED, at LAND_CRAWL_SPEED in the last LAND_CRAWL_HEIGHT above the
-        ground, on to LAND_PUSH_DEPTH below it; touchdown is detected in _update_phase. (It used to
-        stop at z = -0.5, inside the safety filter's 2 m band that held the vehicle at 2 m.)
+        ground, and on below it until touchdown is detected in _update_phase. (It used to stop at
+        z = -0.5, inside the safety filter's 2 m band that held the vehicle at 2 m; W4-06b: and then
+        at 0.5 m below the ground, which a tier's offset could hold the vehicle above.)
         The open-loop landing (blind_landing) adds the thrust to send ('thrust').
         """
         start = self.landing_start_position if self.landing_start_position is not None else state['position']
         if self.blind_landing is not None:
-            return self._setpoint_blind(start, current_time)
-        descending = (self.landing_setpoint_z < self.ground_z + self.LAND_PUSH_DEPTH
-                      or not (self.gps_available and self.position_trusted))
+            return self._setpoint_blind(start, state, current_time)
         rate = self.LAND_SPEED if self.ground_z - self.landing_setpoint_z > self.LAND_CRAWL_HEIGHT \
             else self.LAND_CRAWL_SPEED
         return {
             'position': np.array([start[0], start[1], self.landing_setpoint_z]),
-            'velocity': np.array([0.0, 0.0, rate if descending else 0.0]),
+            'velocity': np.array([0.0, 0.0, rate]),
             'yaw': self.landing_yaw,
         }
 
-    def _setpoint_blind(self, start, current_time) -> Dict:
+    def _setpoint_blind(self, start, state, current_time) -> Dict:
         """The open-loop landing's setpoint: the horizontal hold, the predicted height and vertical
-        speed, and the thrust (the measured hover thrust times 1 - a / g)."""
+        speed, and the thrust: the measured hover thrust times 1 - a / g, over the measured tilt's
+        cos(roll) cos(pitch) (at most 30 degrees counted)."""
         profile = self.blind_landing
         t = current_time - profile['start']
         a_brake, a_sink, v_d = self.BLIND_BRAKE_ACCEL, self.BLIND_SINK_ACCEL, self.BLIND_DESCENT_SPEED
@@ -788,7 +831,9 @@ class FlightModeSupervisor:
             'yaw': self.landing_yaw,
         }
         if profile['hover'] is not None:
-            setpoint['thrust'] = profile['hover'] * (1.0 - accel / GRAVITY)
+            tilt = max(math.cos(float(state['attitude'][0])) * math.cos(float(state['attitude'][1])),
+                       math.cos(math.radians(30.0)))
+            setpoint['thrust'] = profile['hover'] * (1.0 - accel / GRAVITY) / tilt
         return setpoint
 
     def _setpoint_emergency(self, state) -> Dict:

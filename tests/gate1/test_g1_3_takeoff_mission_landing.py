@@ -198,11 +198,13 @@ def test_g1_3_takeoff_waits_for_bias_learned():
 @pytest.mark.parametrize('plant, core, highest, contact', [(0.728, 0.6, 0.74, 0.60), (0.6, 0.728, 3.86, 0.70)])
 def test_g1_3_gps_loss_during_takeoff_before_the_bias_is_learned_lands_open_loop(plant, core, highest, contact):
     """G1.3 (W4-08b handoff): a 20 % hover-thrust error and the GPS lost 2 s after the take-off
-    command, before bias_learned. The take-off reacts to the loss itself: it holds the thrust that
-    held the climb (measured, corrected by the measured acceleration) and lands open loop. The
+    command, before bias_learned, for 8 s. The take-off reacts to the loss itself: it holds the thrust
+    that held the climb (measured, corrected by the measured acceleration) and lands open loop. The
     vehicle climbs at most 1.2 m more (highest `highest` m), reaches the ground at under 1 m/s
-    (measured `contact` m/s), and is LANDED with thrust 0 by the end. Without the reaction it
-    climbed 41-43 m in 8 s, or hit the ground at 4.65 m/s."""
+    (measured `contact` m/s), and is LANDED with thrust 0 by the end (W4-06b: with plant 0.60 the GPS
+    returns before the open-loop timer and the closed-loop landing, which now descends on below the
+    ground until touchdown, takes over; it stopped 0.5 m under it and the core's 0.728 held the vehicle
+    1.26 m up for good). Without the reaction it climbed 41-43 m in 8 s, or hit the ground at 4.65 m/s."""
     lost = Flight(seconds=40.0, plant_hover=plant, core_hover=core, gps_loss=(2.0, 8.0))
     k = next(i for i, r in enumerate(lost.rows) if not r[8])
     assert not lost.rows[k][6]['bias_learned'] and lost.mode[k] == 'land'
@@ -214,12 +216,14 @@ def test_g1_3_gps_loss_during_takeoff_before_the_bias_is_learned_lands_open_loop
     assert lost.rows[-1][1] == 'landed' and lost.thrust[-1] == 0.0 and lost.z[-1] == 0.0
 
 
-def test_g1_3_gps_loss_during_takeoff_after_the_bias_is_learned_hovers():
-    """G1.3: the same loss 6 s after the take-off command, with the bias learned (at about 5 s): the
-    estimate can be used, so the take-off hovers (H-inf) where it stops, and holds height within
-    1 m during the 8 s outage."""
+def test_g1_3_gps_loss_just_after_the_takeoff_hovers():
+    """G1.3: the same loss 6 s after the take-off command, the take-off just over (TRACK) with the
+    bias learned: the estimate can be used, so the vehicle hovers (H-inf) where it stops, and holds
+    height within 1 m during the 8 s outage. (W4-06b, B-2 b: a loss while still in TAKEOFF, with or
+    without bias_learned, lands open loop: tests/supervisor/test_landing_without_gps.py.)"""
     lost = Flight(seconds=25.0, gps_loss=(6.0, 8.0), land=False)
     k = next(i for i, r in enumerate(lost.rows) if not r[8])
+    assert lost.mode[k - 1] == 'track'
     assert lost.rows[k][6]['bias_learned'] and lost.mode[k] == 'hover'
     window = slice(k, k + int(round(8.0 / DT)))
     assert np.max(np.abs(lost.z[window] - lost.z[k])) < 1.0

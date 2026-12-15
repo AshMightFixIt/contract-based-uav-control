@@ -420,8 +420,10 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
             system_conditions, position_ok, imu_ok, planner_emergency, planner_controller
         )
 
-        # 8. Supervisor: get setpoint + controller choice
+        # 8. Supervisor: get setpoint + controller choice; the estimator's status, with whether the
+        # height is measured (W4-06b, B-2: the landing's touchdown needs it, not a trusted position)
         estimator_status = self.ekf.get_status()
+        estimator_status['height_trusted'] = self._height_trusted(estimator_status)
         setpoint, controller_name = self.supervisor.update(
             state_dict, system_conditions, recommended, gps_ok, self.time,
             estimator_status=estimator_status
@@ -472,7 +474,7 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         control, cbf_intervened = self.cbf_filter.filter_control(
             state_dict, nominal_control, self.time
         )
-        self.supervisor.note_thrust(control['thrust'])
+        self.supervisor.note_thrust(control['thrust'], state_dict['attitude'])
 
         # 10b. The command just sent, as the acceleration it produces, for the EKF's next
         # predict (W4-08b; estimation/command.py): after the CBF filter, with the hover
@@ -543,6 +545,20 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         return {'thrust': 0.0, 'torques': np.zeros(3),
                 'desired_attitude': np.array([0.0, 0.0, float(state['attitude'][2])]),
                 'desired_rates': np.zeros(3)}
+
+    def _height_trusted(self, status: Dict) -> bool:
+        """Whether the height is measured on this step (W4-06b, B-2 a), whatever the horizontal
+        position's eph: the GPS z position used in this update (fused, or reset to it), and its
+        published height within the estimator's POSITION_UNTRUSTED_EPV (3.5 m): in pass-through
+        PX4's epv (its z valid; P_zz is epv^2), in fusion the glide's vertical offset from the
+        measurement (the published height glides back to it after an outage)."""
+        used = set(status['fused'].get('gps_position', ())) | set(status['reset'].get('gps_position', ()))
+        if 2 not in used:
+            return False
+        limit = self.ekf.POSITION_UNTRUSTED_EPV
+        if self.ekf.mode == 'passthrough':
+            return float(status['epv']) <= limit
+        return abs(float(status['glide_offset'][2])) <= limit
 
     def current_hover_thrust(self) -> float:
         """The hover thrust in use: the active tier's (all three are kept equal by the adaptation)."""
