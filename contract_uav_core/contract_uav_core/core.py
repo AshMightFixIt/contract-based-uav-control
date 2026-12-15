@@ -468,8 +468,9 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
             self.controller_switcher.get_active_controller()].hover_thrust if on_the_ground
             else float(nominal_control['thrust']))
 
-        # 10. CBF safety filter, told the flight phase and the ground (T5: no altitude floor near it)
-        self.cbf_filter.set_flight_phase(mode.value)
+        # 10. CBF safety filter, told the flight phase and the ground (T5: no altitude floor near it;
+        # W4-06b, SF-1: no vertical rule in the open-loop landing, 'land_blind')
+        self.cbf_filter.set_flight_phase('land_blind' if self.supervisor.blind_landing is not None else mode.value)
         self.cbf_filter.set_ground_z(self.supervisor.ground_z)
         control, cbf_intervened = self.cbf_filter.filter_control(
             state_dict, nominal_control, self.time

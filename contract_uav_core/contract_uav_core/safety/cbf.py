@@ -67,7 +67,14 @@ class CBFSafetyFilter:
 
     # Flight phases (FlightMode values) in which the vehicle is meant to be at or near the
     # ground: the altitude floor does not apply (W4-06, T5)
-    GROUND_PHASES = frozenset({'idle', 'takeoff', 'land', 'landed'})
+    GROUND_PHASES = frozenset({'idle', 'takeoff', 'land', 'landed', 'land_blind'})
+    # The open-loop landing (the core's phase 'land_blind', W4-06b, review R-06 SF-1): no vertical
+    # rule at all (floor, ceiling, the speed rule's vertical part). Its thrust is measured, not
+    # derived from the estimate, and the estimate it would act on is dead reckoning: with a 33 %
+    # hover error an estimated 14.9 m/s descent made the speed rule replace the landing thrust with
+    # the hover thrust 0.77 m up, the vehicle climbed, and the timed LANDED cut the thrust 2.35 m up
+    # (6.88 m/s at the ground). The attitude rules (tilt, the speed rule's horizontal part) stay.
+    VERTICAL_FREE_PHASES = frozenset({'land_blind'})
     # On the ground (IDLE, LANDED) the command is passed unchanged (thrust 0): no rule acts there
     # (W4-06b, review R-06 SF-2). The ceiling and speed rules read the estimate, which without GPS can
     # run away on the ground: they turned the thrust 0 into min_thrust 0.12 on 1400 LANDED steps,
@@ -118,7 +125,8 @@ class CBFSafetyFilter:
 
     def set_flight_phase(self, phase: Optional[str]):
         """The supervisor's flight phase (FlightMode value: 'idle', 'takeoff', 'track', 'hover',
-        'land', 'landed', 'emergency'), or None (airborne). The core sets it every step."""
+        'land', 'landed', 'emergency'; or 'land_blind', the open-loop landing), or None (airborne).
+        The core sets it every step."""
         self.phase = None if phase is None else str(phase)
 
     def set_hover_thrust(self, hover_thrust: float):
@@ -248,20 +256,23 @@ class CBFSafetyFilter:
         a_low, a_high = -math.inf, math.inf          # bounds on the NED vertical acceleration
         lam = self.altitude_rate
 
-        # 1. Altitude floor (height above it: altitude_max - z >= 0) and ceiling (z - altitude_min)
-        if self.floor_applies():
+        # 1. Altitude floor (height above it: altitude_max - z >= 0) and ceiling (z - altitude_min);
+        # no vertical rule in VERTICAL_FREE_PHASES
+        vertical = self.phase not in self.VERTICAL_FREE_PHASES
+        if vertical and self.floor_applies():
             h = self.altitude_max - z
             a_high = min(a_high, lam * lam * h - 2.0 * lam * vz)
-        h = z - self.altitude_min
-        a_low = max(a_low, -(lam * lam * h) - 2.0 * lam * vz)
+        if vertical:
+            h = z - self.altitude_min
+            a_low = max(a_low, -(lam * lam * h) - 2.0 * lam * vz)
 
         # 2. Speed: do not add to the vertical speed, and level the attitude
         speed = float(np.linalg.norm(velocity))
         level = False
         if speed >= self.velocity_max - self.margin:
-            if vz < 0.0:
+            if vertical and vz < 0.0:
                 a_low = max(a_low, 0.0)              # climbing: no more upward acceleration
-            elif vz > 0.0:
+            elif vertical and vz > 0.0:
                 a_high = min(a_high, 0.0)            # descending: no more downward acceleration
             level = True
             rules.append('velocity')

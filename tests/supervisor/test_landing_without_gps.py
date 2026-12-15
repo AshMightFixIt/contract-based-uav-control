@@ -245,3 +245,45 @@ def test_the_open_loop_thrust_counts_the_tilt():
     tilted_thrust = setpoint['thrust']
     setpoint, _ = supervisor.update(level, {'wind_speed': 0.5, 'disturbance': 0.0}, 'PID', False, t + 0.02)
     assert tilted_thrust * np.cos(0.3) == pytest.approx(setpoint['thrust'], rel=1e-3)
+
+
+def test_sf1_the_safety_filter_leaves_the_open_loop_landing_alone():
+    """W4-06b (review R-06 SF-1): plant 0.60, core 0.80 (a 33 % hover error), the GPS lost for good 2 s
+    after the take-off command. The open-loop landing's estimate is dead reckoning (it reaches a
+    14.9 m/s descent); at 17c8294 the filter's speed rule replaced the landing thrust with the core's
+    hover, 0.80, 0.77 m up, the vehicle climbed, LANDED cut the thrust 2.35 m up and it hit the ground
+    at 6.88 m/s. Now the core tells the filter 'land_blind' and no vertical rule acts: the thrust sent
+    is the profile's on every open-loop step, one contact at 0.54 m/s (bound 1.0), LANDED on the
+    ground (OBSERVED: contact 15.60 s, LANDED 15.70 s)."""
+    flight = Flight(30.0, plant=0.6, core=0.8, takeoff=True, loss=T_ARM + 2.0)
+    blind = [i for i, r in enumerate(flight.rows) if r[6] is not None]
+    assert len(blind) > 500 and flight.rows[blind[0]][6]['hover'] == pytest.approx(0.6, abs=0.03)
+    for i in blind:            # the profile's thrust, at most hover / cos(30 deg) x (1 + 0.1 / g)
+        assert flight.thrust[i] <= flight.rows[i][6]['hover'] * 1.2         # never the core's 0.80 hover
+    contacts = flight.contacts()
+    assert len(contacts) == 1 and 0.0 < contacts[0][1] < 1.0
+    k = flight.assert_landed_for_good()
+    assert flight.height[k] == 0.0
+
+
+def test_sf1_no_vertical_rule_in_land_blind_but_the_tilt_limit_stays():
+    """W4-06b (SF-1), the filter alone: in 'land_blind' a runaway estimate (14.9 m/s down 0.8 m up,
+    or near the ceiling) changes no thrust; in 'land' the same estimate does; the tilt limit acts in
+    both."""
+    from contract_uav_core.safety.cbf import CBFSafetyFilter
+    cbf = CBFSafetyFilter(airframe=type('X500', (), {'hover_thrust': 0.6, 'min_thrust': 0.12, 'max_thrust': 1.0}))
+    command = {'thrust': 0.55, 'torques': np.zeros(3), 'desired_attitude': np.array([0.0, 0.0, 0.0])}
+    for z, vz in [(-0.8, 14.9), (-49.0, -3.0)]:
+        state = {'position': np.array([0.0, 0.0, z]), 'velocity': np.array([0.0, 0.0, vz]),
+                 'attitude': np.zeros(3), 'rates': np.zeros(3)}
+        cbf.set_flight_phase('land_blind')
+        control, _ = cbf.filter_control(state, command, 1.0)
+        assert control['thrust'] == 0.55
+        cbf.set_flight_phase('land')
+        assert cbf.filter_control(state, command, 1.0)[0]['thrust'] != 0.55
+    tilted = dict(command, desired_attitude=np.array([0.8, 0.0, 0.0]))
+    cbf.set_flight_phase('land_blind')
+    state = {'position': np.array([0.0, 0.0, -3.0]), 'velocity': np.zeros(3), 'attitude': np.zeros(3),
+             'rates': np.zeros(3)}
+    control, intervened = cbf.filter_control(state, tilted, 1.0)
+    assert intervened and control['desired_attitude'][0] == pytest.approx(cbf.tilt_max)
