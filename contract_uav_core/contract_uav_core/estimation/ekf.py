@@ -470,6 +470,8 @@ class ContractAwareEKF:
         into command_bias and the bias held after take-off holds no ground reaction. Once this has
         been called, it alone decides; before, the heuristic of GROUND_CLEARANCE does (it assumes
         that the NED origin is the ground). It holds until called again.
+        W4-06b (review R-06 SF-2): while landed, a velocity component without a GPS velocity in the
+        update is fused as zero (LANDED_VELOCITY_SIGMA), as PX4 does at rest on the ground.
         """
         self._landed = bool(landed)
 
@@ -777,6 +779,31 @@ class ContractAwareEKF:
         j, k = self._SLOT[row]
         return self._cov[j][2 * k]
 
+    # W4-06 fix round (review R-06 SF-2; a declared exception of W4-06b): while set_landed(True), a
+    # velocity component without a GPS (or PX4) velocity in this update is fused as zero, with this
+    # sigma, as PX4's EKF2 fuses zero velocity at rest on the ground. Without it, after a landing
+    # without GPS the velocity the dead reckoning had at touchdown stayed (-7.55 or +11.9 m/s) and
+    # the estimate ran 256-600 m away while the vehicle stood on the ground.
+    LANDED_VELOCITY_SIGMA = 0.1   # m/s
+
+    def _fuse_landed_velocity(self):
+        """Fuse v = 0 on each velocity component no GPS velocity was used for in this update (while
+        set_landed(True)); a scalar Kalman update in its pair's block, as _fuse does."""
+        used = set(self.last_fused.get('gps_velocity', ())) | set(self.last_reset.get('gps_velocity', ()))
+        r = self.LANDED_VELOCITY_SIGMA ** 2
+        for row in (3, 4, 5):
+            if row in used:
+                continue
+            j, _ = self._SLOT[row]
+            a, b = self.PAIRS[j]
+            paa, pab, pbb = self._cov[j]
+            s = pbb + r
+            ka, kb = pab / s, pbb / s
+            y = 0.0 - float(self.x[b])
+            self._cov[j] = [paa - ka * pab, pab - kb * pab, pbb - kb * pbb]
+            self.x[a] += ka * y
+            self.x[b] += kb * y
+
     def _set_row(self, row: int, value: float, variance: float):
         """Set one state row to a value, with a variance and no correlation (reset, pass-through)."""
         j, k = self._SLOT[row]
@@ -995,6 +1022,8 @@ class ContractAwareEKF:
         if self.mode == 'passthrough':
             self._pass_through(measurements, sensors)
             px4_counters = self._px4_reset_counters(sensors)
+        if self._landed:
+            self._fuse_landed_velocity()
         self._after_measurements(published_before, px4_counters)
         if estimation_quality != self.estimation_quality:
             log = logger.warning if estimation_quality == "emergency" else logger.info

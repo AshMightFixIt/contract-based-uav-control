@@ -68,6 +68,11 @@ class CBFSafetyFilter:
     # Flight phases (FlightMode values) in which the vehicle is meant to be at or near the
     # ground: the altitude floor does not apply (W4-06, T5)
     GROUND_PHASES = frozenset({'idle', 'takeoff', 'land', 'landed'})
+    # On the ground (IDLE, LANDED) the command is passed unchanged (thrust 0): no rule acts there
+    # (W4-06b, review R-06 SF-2). The ceiling and speed rules read the estimate, which without GPS can
+    # run away on the ground: they turned the thrust 0 into min_thrust 0.12 on 1400 LANDED steps,
+    # and an estimated 15 m/s descent into the hover thrust.
+    PASS_PHASES = frozenset({'idle', 'landed'})
 
     def __init__(self, airframe=None):
         """airframe: optional; anything with hover_thrust, min_thrust and max_thrust (a
@@ -228,9 +233,12 @@ class CBFSafetyFilter:
         3. Tilt: the commanded tilt limited to tilt_max (direction kept); level if the measured
            tilt exceeds it.
         The thrust is never above max_thrust. Torques and rates are passed through.
+        In PASS_PHASES (on the ground) the command is returned unchanged and no rule acts.
         """
         safe_control = dict(nominal_control)
         rules = []
+        if self.phase in self.PASS_PHASES:
+            return safe_control, ()
         z = float(state['position'][2]) - self.ground_z
         velocity = np.asarray(state['velocity'], dtype=float)
         vz = float(velocity[2])
