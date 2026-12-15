@@ -272,7 +272,16 @@ class FlightModeSupervisor:
         logger.info(f"Waypoint mission loaded: {len(waypoints)} waypoints")
 
     def command_hover(self, position: np.ndarray, yaw: float = 0.0):
-        """Command hover at a specific position."""
+        """Command hover at a specific position.
+
+        From the ground (IDLE or LANDED; W4-06b, NIT-4) it lifts off straight into HOVER at that
+        point, without the take-off phase: no ramp (the tiers fly to the point at once), no wait for
+        bias_learned, and a GPS loss is a HOVER on dead reckoning, not the take-off's open-loop
+        landing. Use command_takeoff to take off; this stays for callers that want that lift-off (G1.6
+        measures the estimator through it). A warning is logged."""
+        if self.mode in GROUND_MODES:
+            logger.warning("command_hover on the ground: lifting off without the take-off phase "
+                           "(command_takeoff is the take-off)")
         self.hover_position = position.copy()
         self.hover_yaw = yaw
         self.hover_braking = False
@@ -411,6 +420,10 @@ class FlightModeSupervisor:
         # EMERGENCY takes priority: only for truly dangerous conditions
         # H-inf handles wind up to 25 m/s in TRACK mode; emergency is for
         # extreme disturbances or loss of controllability
+        # (NIT-2, W4-06b) Since W4-06 T3 the core passes disturbance 0 (conditions.py: the contracts'
+        # disturbance is a torque and nothing has a torque path; handed to W4-11), so its two tests
+        # here (> 5 into EMERGENCY, < 3 out of it) never decide anything when the core calls. They are
+        # kept for a caller that passes a disturbance, and for W4-11's measured one.
         if self.mode != FlightMode.EMERGENCY and (self.mode != FlightMode.TAKEOFF or not self.landed):
             if wind > self.emergency_wind or disturbance > 5.0:
                 self.emergency_altitude = min(state['position'][2] - 2.0, self.ground_z - 5.0)

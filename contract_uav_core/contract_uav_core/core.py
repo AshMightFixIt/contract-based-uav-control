@@ -636,7 +636,8 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
         self.supervisor.set_waypoints(waypoints)
 
     def command_hover(self, position: np.ndarray, yaw: float = 0.0):
-        """Command hover at a specific position."""
+        """Command hover at a specific position. From the ground (IDLE, LANDED) it lifts off
+        without the take-off phase (FlightModeSupervisor.command_hover; W4-06b, NIT-4)."""
         self.supervisor.command_hover(position, yaw)
 
     def command_land(self):
@@ -651,7 +652,13 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
 
     def command_takeoff(self, altitude: Optional[float] = None) -> bool:
         """Take off from the ground (IDLE or LANDED) to `altitude` m (default 5 m) above it; then
-        the loaded mission (TRACK), or HOVER there. False in any other phase."""
+        the loaded mission (TRACK), or HOVER there. False in any other phase. An altitude below the
+        safety filter's floor (2 m above the ground) raises ValueError (W4-06b, NIT-5): the take-off
+        would end in HOVER inside the floor's band, where the filter pushes up (0.60 -> 0.66 at 1 m)."""
+        floor = -float(self.cbf_filter.altitude_max)
+        if altitude is not None and float(altitude) < floor:
+            raise ValueError(f"take-off altitude {altitude!r} m is below the safety filter's floor, "
+                             f"{floor:g} m above the ground")
         return self.supervisor.command_takeoff(altitude)
 
     def command_emergency(self):

@@ -146,3 +146,31 @@ def test_the_core_runs_no_tier_on_the_ground():
     assert control['desired_attitude'][2] == pytest.approx(0.7, abs=0.01)
     assert ctrl.ekf._landed is True and not ctrl.ekf.get_status()['command']
     assert not ctrl.controller_switcher.switch_history
+
+
+@pytest.mark.parametrize('altitude', [1.0, 1.99])
+def test_nit5_a_takeoff_below_the_safety_filters_floor_is_refused(altitude):
+    """W4-06b (NIT-5): command_takeoff(1.0) ended in HOVER 1 m up, inside the filter's 2 m floor band,
+    where the filter pushed up (0.60 -> 0.66). The core refuses an altitude below the floor
+    (ValueError naming it) and changes nothing; 2 m and above are taken."""
+    from contract_uav_core.core import AdaptiveDroneController
+    ctrl = AdaptiveDroneController(dt=0.02, airframe='x500_sitl', on_ground=True)
+    with pytest.raises(ValueError, match="below the safety filter's floor, 2 m"):
+        ctrl.command_takeoff(altitude)
+    assert ctrl.supervisor.get_mode().value == 'idle'
+    assert ctrl.command_takeoff(2.0) and ctrl.supervisor.get_mode().value == 'takeoff'
+
+
+def test_nit4_command_hover_on_the_ground_lifts_off_without_the_takeoff_phase(caplog):
+    """W4-06b (NIT-4), documented: command_hover from IDLE goes straight to HOVER at the point (no
+    ramp, no bias wait, a GPS loss handled as in HOVER), with a warning that command_takeoff is the
+    take-off. In the air it logs nothing."""
+    supervisor = sup(on_ground=True)
+    with caplog.at_level(logging.WARNING, logger='contract_uav_core.control.supervisor'):
+        supervisor.command_hover(np.array([0.0, 0.0, -5.0]))
+    assert supervisor.get_mode().value == 'hover' and supervisor.hover_reason == 'commanded'
+    assert any('without the take-off phase' in r.getMessage() for r in caplog.records)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger='contract_uav_core.control.supervisor'):
+        supervisor.command_hover(np.array([1.0, 0.0, -5.0]))
+    assert not any('without the take-off phase' in r.getMessage() for r in caplog.records)
