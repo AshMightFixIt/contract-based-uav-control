@@ -147,7 +147,8 @@ def test_g1_3_mission_completes_with_every_waypoint_counted(flight):
 
 
 def test_g1_3_landing_touches_down_slowly_then_idles(flight):
-    """G1.3: the landing reaches the ground (once, no bounce) at under 0.5 m/s (measured 0.19 m/s),
+    """G1.3: the landing reaches the ground (once, no bounce) at under 0.5 m/s (measured 0.31 m/s, the
+    crawl speed, PX4's MPC_LAND_CRWL; 0.19 m/s while the setpoint stopped 0.5 m under the ground, W4-06b),
     LANDED follows within 2 s of the contact, then the thrust is 0 on every step and the estimator
     is told it is landed. No filter thrust boost on the way down or on the ground (it held 2 m)."""
     k_land = flight.first('land')
@@ -243,7 +244,7 @@ def test_g1_3_a_hover_thrust_error_is_learned_in_flight_and_the_flight_completes
     converges on the plant's within 0.01, the take-off ends, the height error in TRACK and HOVER
     stays below 0.3 m from 15 s after the take-off command (last above it: `settled` s after the
     command, OBSERVED), both waypoints are reached, and, 10 s of HOVER later, the vehicle touches
-    down once below 0.5 m/s (measured 0.19 m/s), LANDED, thrust 0."""
+    down once below 0.5 m/s (measured 0.31 m/s), LANDED, thrust 0."""
     flight = Flight(seconds=60.0, plant_hover=plant, core_hover=core, land_after=10.0)
     k_track = flight.first('track')
     assert flight.rows[k_track][6]['bias_learned']

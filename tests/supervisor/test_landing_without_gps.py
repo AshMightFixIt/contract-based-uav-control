@@ -179,7 +179,7 @@ def test_passthrough_with_only_eph_bad_lands_on_the_measured_height():
     """B-2 (a, d): pass-through (the ROS node's mode), PX4's estimate valid with its height good
     (epv 0.8 m) and eph 6 m from 10 s on. HOVER (position untrusted), the time limit lands at 30 s,
     closed loop on the measured height (not open loop: the height is measured), touchdown at
-    0.19 m/s, LANDED with thrust 0 1.0 s after the contact (OBSERVED). At 17c8294: LAND for ever at
+    0.31 m/s, LANDED with thrust 0 1.0 s after the contact (OBSERVED). At 17c8294: LAND for ever at
     min_thrust 0.12, the setpoint 23 m under the ground, as touchdown waited for eph."""
     flight = Flight(60.0, loss=10.0, passthrough=True)
     k_land = flight.first('land')
@@ -193,9 +193,10 @@ def test_passthrough_with_only_eph_bad_lands_on_the_measured_height():
 
 def test_the_gps_back_during_the_open_loop_landing_hands_over_to_the_closed_loop():
     """B-2 (c): the steady hover's loss at 20 s, the GPS back at 50 s, during the time limit's open-loop
-    landing (from 45.42 s). On the first step with a measured height the open-loop profile ends and
-    the closed-loop landing takes over from where the vehicle is: LANDED by its touchdown detector
-    (1 s on the ground, still), long before the open-loop timer (37.5 s), thrust 0 to the end."""
+    landing (from 45.42 s). Once the published height is back on the measurement (50.48 s, 0.4 m up)
+    the open-loop profile ends and the closed-loop landing takes over from where the vehicle is: one
+    contact at 0.18 m/s (54.92 s), LANDED 55.68 s by its touchdown detector, long before the
+    open-loop timer (37.5 s), thrust 0 to the end (OBSERVED)."""
     flight = Flight(70.0, back=50.0)
     k_land = flight.first('land')
     assert flight.rows[k_land][6] is not None
@@ -212,13 +213,13 @@ def test_the_gps_back_during_the_open_loop_landing_hands_over_to_the_closed_loop
 
 @pytest.mark.parametrize('mode, used, epv, glide, trusted', [
     ('fusion', (0, 1, 2), 0.3, 0.0, True), ('fusion', (0, 1), 0.3, 0.0, False),
-    ('fusion', (), 0.3, 0.0, False), ('fusion', (0, 1, 2), 0.3, 3.6, False), ('fusion', (0, 1, 2), 9.0, 0.0, True),
+    ('fusion', (), 0.3, 0.0, False), ('fusion', (0, 1, 2), 0.3, 0.31, False), ('fusion', (0, 1, 2), 9.0, 0.29, True),
     ('passthrough', (0, 1, 2), 0.8, 0.0, True), ('passthrough', (0, 1, 2), 3.6, 0.0, False),
-    ('passthrough', (0, 1), 0.8, 0.0, False)])
+    ('passthrough', (0, 1), 0.8, 0.0, False), ('passthrough', (0, 1, 2), 0.8, 2.0, False)])
 def test_the_height_is_trusted_when_it_is_measured(mode, used, epv, glide, trusted):
     """B-2 (a): height_trusted, whatever eph: the GPS (in pass-through PX4's) z used in this update;
-    in pass-through with PX4's epv <= 3.5 m; in fusion with the published height's glide offset from
-    the measurement <= 3.5 m (the filter's own epv does not count once the height is measured)."""
+    in pass-through with PX4's epv <= 3.5 m; and the published height glided back to the measurement
+    within 0.3 m (the filter's own epv does not count once the height is measured)."""
     from contract_uav_core.core import AdaptiveDroneController
     ctrl = AdaptiveDroneController(dt=DT, airframe='x500_sitl', estimator_mode=mode, use_horizon_planner=False)
     status = {'fused': {'gps_position': used}, 'reset': {}, 'epv': epv, 'glide_offset': np.array([0.0, 0.0, glide])}
@@ -287,3 +288,69 @@ def test_sf1_no_vertical_rule_in_land_blind_but_the_tilt_limit_stays():
              'rates': np.zeros(3)}
     control, intervened = cbf.filter_control(state, tilted, 1.0)
     assert intervened and control['desired_attitude'][0] == pytest.approx(cbf.tilt_max)
+
+
+def landing_supervisor(z=-0.2):
+    """A supervisor in a closed-loop LAND whose vehicle is at z (the estimate), height measured."""
+    from contract_uav_core.control.supervisor import FlightModeSupervisor
+    supervisor = FlightModeSupervisor(0.02)
+    supervisor.command_land()
+    return supervisor
+
+
+def land_step(supervisor, t, z, vz, measured=True):
+    state = {'position': np.array([0.0, 0.0, z]), 'velocity': np.array([0.0, 0.0, vz]),
+             'attitude': np.zeros(3), 'rates': np.zeros(3)}
+    return supervisor.update(state, {'wind_speed': 0.5, 'disturbance': 0.0}, 'PID', measured, t,
+                             estimator_status={'position_trusted': measured, 'height_trusted': measured})
+
+
+def test_touchdown_needs_the_vehicle_pressed_down_and_not_sinking():
+    """B-2: the touchdown detector (height <= 0.3 m, |vz| <= 0.2 m/s for 1 s) also needs the closed-loop
+    setpoint at or under the ground, and the height not dropping more than 0.05 m during the dwell.
+    Handed over 0.44 m up in a 1 m/s descent, the H-inf held the vehicle 0.22 m up with the setpoint
+    still above the ground, then crept down at 0.05-0.13 m/s: LANDED cut the thrust 0.22 and 0.15 m up.
+    Here: still at 0.2 m with the setpoint 1 m up for 3 s: no touchdown; then creeping at 0.1 m/s:
+    none while it sinks; on the ground and still: LANDED after 1 s."""
+    supervisor = landing_supervisor()
+    t = 0.0
+    land_step(supervisor, t, -1.0, 0.0)                            # the landing starts 1 m up
+    for _ in range(150):                                           # 3 s: setpoint still above the ground
+        t += 0.02
+        land_step(supervisor, t, -0.2, 0.0)
+        if supervisor.landing_setpoint_z >= supervisor.ground_z:
+            break
+        assert supervisor.get_mode().value == 'land'
+    z = -0.2
+    while z < 0.0:                                                 # creeping down at 0.1 m/s
+        t += 0.02
+        z = min(z + 0.1 * 0.02, 0.0)
+        land_step(supervisor, t, z, 0.1)
+    assert supervisor.get_mode().value == 'land'
+    for k in range(60):
+        t += 0.02
+        land_step(supervisor, t, 0.0, 0.0)
+        if supervisor.get_mode().value == 'landed':
+            break
+    assert supervisor.get_mode().value == 'landed' and k < 50          # the dwell may begin in the last 5 cm
+
+
+def test_at_the_ground_the_measured_height_does_not_hand_over_to_a_tier():
+    """B-2 (c): the height measured again during the open-loop landing with the vehicle within 0.3 m
+    of the ground: the open-loop thrust stays (a tier there, with a hover thrust above the vehicle's,
+    lifted it off again: a second contact 8 s later, plant 0.5 / core 0.6) and the touchdown
+    detector decides on the measured height: LANDED after 1 s, well before the open-loop timer."""
+    supervisor = landing_supervisor()
+    t = 0.0
+    for _ in range(50):                                            # 1 s without a height, 3 m up
+        land_step(supervisor, t, -3.0, 0.5, measured=False)
+        t += 0.02
+    assert supervisor.blind_landing is not None
+    timer = supervisor.blind_landing['start'] + supervisor.blind_landing['landed_after']
+    for k in range(60):                                            # measured again, on the ground
+        setpoint, _ = land_step(supervisor, t, -0.02, 0.0)
+        t += 0.02
+        if supervisor.get_mode().value == 'landed':
+            break
+        assert supervisor.blind_landing is not None                    # the open-loop profile stays
+    assert supervisor.get_mode().value == 'landed' and t < timer - 1.0

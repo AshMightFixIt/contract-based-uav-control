@@ -146,10 +146,14 @@ def test_with_a_measured_height_the_limit_lands_closed_loop_on_it():
         supervisor.update(at([2.0, 0.0, -5.0]), CALM, 'PID', True, t, estimator_status=status)
         t += 0.02
     assert supervisor.get_mode().value == 'land' and supervisor.blind_landing is None
-    for _ in range(60):                                                     # on the ground, still
+    steps = 0
+    while supervisor.get_mode().value == 'land' and steps < 1000:          # on the ground, still
         supervisor.update(at([2.0, 0.0, 0.0]), CALM, 'PID', True, t, estimator_status=status)
-        t += 0.02
+        t, steps = t + 0.02, steps + 1
     assert supervisor.get_mode().value == 'landed'
+    # once the descending setpoint has reached the ground (5 m: 7 s at 0.5 m/s, 5 s at the crawl),
+    # plus the detector's 1 s
+    assert steps * 0.02 == pytest.approx(13.0, abs=0.5)
 
 
 def test_the_closed_loop_landing_takes_over_when_the_height_is_measured_again():
@@ -255,10 +259,11 @@ def test_closed_loop_an_untrusted_hover_lands_and_touches_down_once_trusted():
     a commanded hover, GPS lost for 30 s from 6 s (the bias learned). LAND 20 s after the flag
     dropped; W4-06b (B-2): without a measured height, open loop on the thrust measured before the loss
     (no free fall: |vz| < 1.2 m/s; the ground at 1.05 m/s, OBSERVED); its timer (from the estimate's
-    3 epv) is still running when the GPS returns at 36 s, and the closed-loop landing takes over:
-    LANDED 1 s later on its touchdown detector, thrust 0 (a lift of millimetres at the hand-over,
-    the second contact at 0.01 m/s). At 17c8294 the landing followed the dead-reckoned estimate down
-    with no floor and touched down at 0.4 m/s once the GPS was back."""
+    3 epv) is still running when the GPS returns at 36 s. The vehicle is on the ground then, so the
+    open-loop thrust stays and the touchdown detector decides on the measured height once the
+    published height has glided back to it: LANDED 2.08 s after the return, thrust 0, one contact.
+    At 17c8294 the landing followed the dead-reckoned estimate down with no floor and touched down at
+    0.4 m/s once the GPS was back."""
     flight = Flight(70.0, gps_off=[(6.0, 36.0)], mission=False, wind_sensor=False)
     dropped = next(i for i, r in enumerate(flight.rows) if not r[4])
     assert 1.0 < flight.t[dropped] - 6.0 < 2.5
@@ -269,8 +274,8 @@ def test_closed_loop_an_untrusted_hover_lands_and_touches_down_once_trusted():
     vz = np.array([r[3][2] for r in flight.rows])
     assert np.max(np.abs(vz)) < 1.2
     contacts = [i for i in range(1, len(z)) if z[i] >= -1e-9 and z[i - 1] < -1e-9]
-    assert contacts and vz[contacts[0] - 1] < 1.2 and all(vz[i - 1] < 0.1 for i in contacts[1:])
-    assert 36.0 < flight.t[flight.first('landed')] < 37.5                   # on the detector, not the timer
+    assert len(contacts) == 1 and vz[contacts[0] - 1] < 1.2
+    assert 36.0 < flight.t[flight.first('landed')] < 38.5                   # on the detector, not the timer
     assert flight.mode[-1] == 'landed' and flight.rows[-1][5] == 0.0
 
 

@@ -129,6 +129,7 @@ class FlightModeSupervisor:
     LAND_DETECT_HEIGHT = 0.3    # m
     LAND_DETECT_SPEED = 0.2     # m/s
     LAND_DETECT_TIME = 1.0      # s
+    LAND_DETECT_DRIFT = 0.05    # m: sinking more than this during the dwell restarts it (W4-06b)
 
     # The open-loop landing (T1; W4-06b, B-2): after a GPS loss during the take-off (W4-08b handoff:
     # the vertical estimate cannot know a hover-thrust error yet, 20 %: 41-43 m up in 8 s, or the
@@ -218,6 +219,7 @@ class FlightModeSupervisor:
         self.landing_setpoint_z = 0.0
         self.landing_yaw = 0.0
         self.touchdown_since: Optional[float] = None
+        self.touchdown_height = 0.0
         self.landed_time: Optional[float] = None
         # The open-loop landing after a take-off GPS loss (BLIND_*): None, or its profile
         self.blind_landing: Optional[Dict] = None
@@ -638,25 +640,39 @@ class FlightModeSupervisor:
             # fused). Without one the estimated height cannot say where the ground is: declared from
             # it, LANDED cut the thrust 6 m up (G1.6, 40 s), and waiting for a trusted position never
             # ended (hovering at 0.02-0.49 m, or at min_thrust in pass-through, R-06). So it lands open
-            # loop on the measured thrust with a timed LANDED; and back to closed loop once measured.
+            # loop on the measured thrust with a timed LANDED. Once the height is measured again: in
+            # the air, the closed-loop landing takes over from there; at the ground (within
+            # LAND_DETECT_HEIGHT) the open-loop thrust stays and the touchdown detector decides on the
+            # measured height (handed to a tier there, a core hover thrust above the vehicle's lifted
+            # it off again: a second contact 8 s later, plant 0.5 / core 0.6, G1.6 SF-3).
             if self.blind_landing is None and not self.height_trusted:
                 self._start_blind_landing(state, current_time, 'Landing without a measured height')
             if self.blind_landing is not None:
-                if self.height_trusted:
+                if self.height_trusted and height > self.LAND_DETECT_HEIGHT:
                     self._end_blind_landing(state)
-                else:
-                    if current_time - self.blind_landing['start'] >= self.blind_landing['landed_after']:
-                        self._touchdown(current_time)
+                elif current_time - self.blind_landing['start'] >= self.blind_landing['landed_after']:
+                    self._touchdown(current_time)
                     return
-            rate = self.LAND_SPEED if self.ground_z - self.landing_setpoint_z > self.LAND_CRAWL_HEIGHT \
-                else self.LAND_CRAWL_SPEED
-            self.landing_setpoint_z += rate * self.dt
-            near = (height <= self.LAND_DETECT_HEIGHT
+                elif not self.height_trusted:
+                    self.touchdown_since = None
+                    return
+            if self.blind_landing is None:
+                rate = self.LAND_SPEED if self.ground_z - self.landing_setpoint_z > self.LAND_CRAWL_HEIGHT \
+                    else self.LAND_CRAWL_SPEED
+                self.landing_setpoint_z += rate * self.dt
+            # Touchdown: near the ground and still, with the vehicle pressed down (the open-loop
+            # thrust, below the hover, or the closed-loop setpoint at or under the ground), and not
+            # sinking: the dwell restarts whenever the height drops LAND_DETECT_DRIFT below where it
+            # began. (W4-06b: handed over 0.44 m up in a 1 m/s descent, the H-inf braked and held the
+            # vehicle 0.22 m up while its setpoint was still above the ground, then crept down at
+            # 0.05-0.13 m/s; near and slow for 1 s, LANDED cut the thrust 0.22 and 0.15 m up.)
+            pressed = self.blind_landing is not None or self.landing_setpoint_z >= self.ground_z
+            near = (pressed and height <= self.LAND_DETECT_HEIGHT
                     and abs(float(state['velocity'][2])) <= self.LAND_DETECT_SPEED)
             if not near:
                 self.touchdown_since = None
-            elif self.touchdown_since is None:
-                self.touchdown_since = current_time
+            elif self.touchdown_since is None or height < self.touchdown_height - self.LAND_DETECT_DRIFT:
+                self.touchdown_since, self.touchdown_height = current_time, height
             elif current_time - self.touchdown_since >= self.LAND_DETECT_TIME - 1e-9:
                 self._touchdown(current_time)
         elif self.mode != FlightMode.LANDED and self.mode != FlightMode.IDLE:

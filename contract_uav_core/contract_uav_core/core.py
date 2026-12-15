@@ -547,19 +547,23 @@ class AdaptiveDroneController(ControllerPreflightMixin, ConditionsMixin,
                 'desired_attitude': np.array([0.0, 0.0, float(state['attitude'][2])]),
                 'desired_rates': np.zeros(3)}
 
+    # The published height counts as measured only once it has glided back to the measurement within
+    # this (W4-06b, B-2): the landing re-anchors on it and its touchdown detector reads it, and after an
+    # outage the published height glides back at 2 m/s from the dead-reckoned one, up to 5 m off.
+    HEIGHT_GLIDE_TOLERANCE = 0.3   # m, the supervisor's LAND_DETECT_HEIGHT
+
     def _height_trusted(self, status: Dict) -> bool:
         """Whether the height is measured on this step (W4-06b, B-2 a), whatever the horizontal
-        position's eph: the GPS z position used in this update (fused, or reset to it), and its
-        published height within the estimator's POSITION_UNTRUSTED_EPV (3.5 m): in pass-through
-        PX4's epv (its z valid; P_zz is epv^2), in fusion the glide's vertical offset from the
-        measurement (the published height glides back to it after an outage)."""
+        position's eph: the GPS z position used in this update (fused, or reset to it); in
+        pass-through PX4's epv (its z valid; P_zz is epv^2) within the estimator's
+        POSITION_UNTRUSTED_EPV (3.5 m); and the published height's glide back to the measurement
+        within HEIGHT_GLIDE_TOLERANCE."""
         used = set(status['fused'].get('gps_position', ())) | set(status['reset'].get('gps_position', ()))
-        if 2 not in used:
+        if 2 not in used or abs(float(status['glide_offset'][2])) > self.HEIGHT_GLIDE_TOLERANCE:
             return False
-        limit = self.ekf.POSITION_UNTRUSTED_EPV
         if self.ekf.mode == 'passthrough':
-            return float(status['epv']) <= limit
-        return abs(float(status['glide_offset'][2])) <= limit
+            return float(status['epv']) <= self.ekf.POSITION_UNTRUSTED_EPV
+        return True
 
     def current_hover_thrust(self) -> float:
         """The hover thrust in use: the active tier's (all three are kept equal by the adaptation)."""
