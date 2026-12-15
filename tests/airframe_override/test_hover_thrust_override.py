@@ -203,29 +203,60 @@ head = head.replace("    def info(self, *a, **k): pass", "    def info(self, *a,
 exec("LOG = []\n" + head)
 node = node_module.ContractControllerNode()
 tiers = node.ctrl.controller_switcher.controllers.values()
+hover = node.ctrl.hover_thrust
+node.attitude = types.SimpleNamespace(q=[1.0, 0.0, 0.0, 0.0])
+for k, change in enumerate((0.0, 0.005, 0.012, 0.015)):   # W4-06b: as the in-flight adaptation would
+    node.ctrl.controller_switcher.set_hover_thrust(hover + change)
+    node.local_pos = types.SimpleNamespace(timestamp=5_000_000 + 20_000 * k, xy_valid=True, z_valid=True,
+                                           x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0)
+    node._control_loop()                       # one control step, then the log check
 print(json.dumps({"hover": node.ctrl.hover_thrust, "tiers": [t.hover_thrust for t in tiers],
                   "airframe": node.ctrl.airframe.name if node.ctrl.airframe else None,
-                  "params": [node.get_parameter("airframe").value, node.get_parameter("hover_thrust").value],
-                  "logged": [line for line in LOG if line.startswith("Hover thrust used")]}))
+                  "adapt_hover": node.ctrl.adapt_hover,
+                  "params": [node.get_parameter("airframe").value, node.get_parameter("hover_thrust").value,
+                             node.get_parameter("adapt_hover").value],
+                  "logged": [line for line in LOG if line.startswith("Hover thrust used")],
+                  "learned": [line for line in LOG if line.startswith("Hover thrust learned")]}))
 '''
 
 
-@pytest.mark.parametrize('overrides, hover, airframe, says', [
-    ({}, 0.5, None, 'default'), ({'airframe': 'x500_sitl'}, 0.6, 'x500_sitl', 'airframe x500_sitl'),
-    ({'airframe': 'x500_sitl', 'hover_thrust': 0.728}, 0.728, 'x500_sitl', 'override')])
-def test_the_ros_node_parameters_reach_the_core(overrides, hover, airframe, says, tmp_path, run_python):
-    """The node declares airframe ('') and hover_thrust (0.0), passes both to the core and logs the
-    hover thrust used. Run with the stub ROS modules of tests/ros/test_node_control_step.py."""
+def run_node(overrides, tmp_path, run_python):
+    """Build the node with these parameters under the stub ROS modules of
+    tests/ros/test_node_control_step.py (NODE_RUN); returns the finished process."""
     import importlib.util
     root = Path(__file__).resolve().parents[2]
     spec = importlib.util.spec_from_file_location('_node_test', root / 'tests' / 'ros' / 'test_node_control_step.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    proc = run_python(['-c', NODE_RUN, str(module.NODE_PACKAGE_DIR), module.CHILD, json.dumps(overrides)],
+    return run_python(['-c', NODE_RUN, str(module.NODE_PACKAGE_DIR), module.CHILD, json.dumps(overrides)],
                       cwd=tmp_path, timeout=300)
+
+
+@pytest.mark.parametrize('overrides, hover, airframe, says', [
+    ({}, 0.5, None, 'default'), ({'airframe': 'x500_sitl'}, 0.6, 'x500_sitl', 'airframe x500_sitl'),
+    ({'airframe': 'x500_sitl', 'hover_thrust': 0.728}, 0.728, 'x500_sitl', 'override'),
+    ({'airframe': 'x500_sitl', 'adapt_hover': False}, 0.6, 'x500_sitl', 'airframe x500_sitl')])
+def test_the_ros_node_parameters_reach_the_core(overrides, hover, airframe, says, tmp_path, run_python):
+    """The node declares airframe (''), hover_thrust (0.0) and, W4-06b, adapt_hover (true), passes
+    them to the core and logs the hover thrust used. W4-06b: it logs the hover thrust in use again
+    each time it has moved by HOVER_LOG_CHANGE (0.01) since the last log: of +0.005, +0.012 and
+    +0.015, only +0.012 is logged."""
+    proc = run_node(overrides, tmp_path, run_python)
     assert proc.returncode == 0, proc.stderr[-3000:]
     info = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert info['hover'] == hover and info['tiers'] == [hover] * 3 and info['airframe'] == airframe
-    expected = [overrides.get('airframe', ''), overrides.get('hover_thrust', 0.0)]
+    assert info['hover'] == hover and info['airframe'] == airframe
+    assert info['tiers'] == [pytest.approx(hover + 0.015)] * 3
+    assert info['adapt_hover'] is overrides.get('adapt_hover', True)
+    expected = [overrides.get('airframe', ''), overrides.get('hover_thrust', 0.0), overrides.get('adapt_hover', True)]
     assert info['params'] == expected
     assert len(info['logged']) == 1 and f'{hover:.3f}' in info['logged'][0] and says in info['logged'][0]
+    assert info['learned'] == [f'Hover thrust learned in flight: {hover + 0.012:.3f} (configured {hover:.3f})']
+
+
+@pytest.mark.parametrize('value', [-0.6, -0.01])
+def test_the_ros_node_refuses_a_negative_hover_thrust(value, tmp_path, run_python):
+    """W4-06b (NIT-3): a negative hover_thrust parameter (or a NaN) is refused, as the core refuses
+    it: the node does not start. It used to be taken as "not set" (> 0.0 test) without a word."""
+    proc = run_node({'airframe': 'x500_sitl', 'hover_thrust': value}, tmp_path, run_python)
+    assert proc.returncode != 0
+    assert 'hover_thrust parameter must be 0.0 (not set) or > 0' in proc.stderr

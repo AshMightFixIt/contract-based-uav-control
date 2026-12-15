@@ -62,9 +62,11 @@ class ContractControllerNode(Node):
         self.declare_parameter('auto_arm', False)         # safety: off by default
         self.declare_parameter('waypoints', [0.0, 0.0, -5.0])  # flat [x,y,z,...] NED
         # W4-06 (T6b): the airframe file ('' = none: hover 0.5, thrust [0, 1]) and a hover-thrust
-        # override (0.0 = the airframe's, or 0.5 without one); both go to the core
+        # override (0.0 = the airframe's, or 0.5 without one); both go to the core. W4-06b: the
+        # core learns the hover thrust in flight (adapt_hover), the configured one is its start
         self.declare_parameter('airframe', '')
         self.declare_parameter('hover_thrust', 0.0)
+        self.declare_parameter('adapt_hover', True)
 
         freq = self.get_parameter('control_frequency').value
         self.dt = 1.0 / float(freq)
@@ -77,12 +79,19 @@ class ContractControllerNode(Node):
         self.get_logger().info(f"Loaded contract-based core from: {root}")
         airframe = str(self.get_parameter('airframe').value or '').strip() or None
         hover_thrust = float(self.get_parameter('hover_thrust').value or 0.0)
+        if not (hover_thrust == 0.0 or hover_thrust > 0.0):     # W4-06b, NIT-3: negative or NaN
+            self.get_logger().error(f"hover_thrust parameter {hover_thrust} refused: 0.0 (not set) or a thrust > 0")
+            raise ValueError(f"hover_thrust parameter must be 0.0 (not set) or > 0, got {hover_thrust!r}")
+        adapt_hover = bool(self.get_parameter('adapt_hover').value)
         self.ctrl = AdaptiveDroneController(dt=self.dt, use_horizon_planner=use_planner,
                                             airframe=airframe,
-                                            hover_thrust=hover_thrust if hover_thrust > 0.0 else None)
+                                            hover_thrust=hover_thrust if hover_thrust > 0.0 else None,
+                                            adapt_hover=adapt_hover)
         self.get_logger().info(
             f"Hover thrust used: {self.ctrl.hover_thrust:.3f} "
-            f"({'override' if hover_thrust > 0.0 else 'airframe ' + airframe if airframe else 'default, no airframe'})")
+            f"({'override' if hover_thrust > 0.0 else 'airframe ' + airframe if airframe else 'default, no airframe'})"
+            f"{'; learned in flight from there (adapt_hover)' if adapt_hover else ''}")
+        self._hover_logged = self.ctrl.hover_thrust
 
         waypoints = self._parse_waypoints(self.get_parameter('waypoints').value)
         self._run_preflight(waypoints)
@@ -277,6 +286,17 @@ class ContractControllerNode(Node):
             return 'unknown'
         return getattr(status, 'value', str(status))
 
+    # W4-06b: the hover thrust learned in flight is logged when it has moved this much since the
+    # last log (about 2 % of the x500's 0.60; the adaptation moves at most 5 % of it per second)
+    HOVER_LOG_CHANGE = 0.01
+
+    def _log_hover_thrust(self):
+        hover = self.ctrl.get_status()['hover_thrust']
+        if abs(hover - self._hover_logged) >= self.HOVER_LOG_CHANGE:
+            self.get_logger().info(f"Hover thrust learned in flight: {hover:.3f} "
+                                   f"(configured {self.ctrl.hover_thrust:.3f})")
+            self._hover_logged = hover
+
     # ---------- main loop ----------
     def _control_loop(self):
         # Offboard heartbeat must stream >2 Hz before/while armed.
@@ -292,6 +312,7 @@ class ContractControllerNode(Node):
         control, telemetry = self.ctrl.control_step(raw_sensors, t=self._control_time_s())
         self._publish_attitude_setpoint(control)
         self._publish_state(control, telemetry)
+        self._log_hover_thrust()
 
         # Arm + switch to offboard after enough setpoints have streamed.
         if self._setpoint_counter == 20 and self.auto_arm:
